@@ -242,7 +242,14 @@ def test_tags_runs_and_workflows_are_shaped_from_real_replies():
 def test_readme_and_who_is_signed_in_from_real_replies():
     assert gh_data.fetch_readme_path(BUSY_REPO)
     gh_data._login = None
-    assert gh_data.current_login()
+    if os.environ.get("GITHUB_ACTIONS"):
+        # The workflow's own token is no user: GitHub refuses `user` (403
+        # "Resource not accessible by integration"). That must still come
+        # back as a GhError in gh's words, not some other exception.
+        with pytest.raises(gh_data.GhError, match=r"\(HTTP 403\)"):
+            gh_data.current_login()
+    else:
+        assert gh_data.current_login()
 
 
 def test_the_shaped_calls_go_direct():

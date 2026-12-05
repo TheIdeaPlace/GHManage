@@ -109,14 +109,15 @@ def test_repo_lists_ask_for_the_limit(fake_gh):
 
 
 def test_current_login_is_looked_up_once(fake_gh):
-    fake_gh.route("api user", "octo\n")
+    fake_gh.route("api user$", {"login": "octo", "id": 1, "type": "User"})
     assert gh_data.current_login() == "octo"
     assert gh_data.current_login() == "octo"
     assert len(fake_gh.calls) == 1
 
 
-def test_current_login_empty_is_an_error(fake_gh):
-    fake_gh.route("api user", "")
+@pytest.mark.parametrize("reply", ["", "not json", {"id": 1}, {"login": None}, []])
+def test_current_login_empty_is_an_error(fake_gh, reply):
+    fake_gh.route("api user$", reply)
     with pytest.raises(GhError, match="gh auth login"):
         gh_data.current_login()
 
@@ -129,7 +130,7 @@ def _stars(n):
 
 
 def test_fetch_activity_reads_received_events(fake_gh):
-    fake_gh.route("api user -q", "octo")
+    fake_gh.route("api user$", {"login": "octo"})
     fake_gh.route("received_events", _stars(1))
     events, more = gh_data.fetch_activity(100)
     assert fake_gh.called_with("users/octo/received_events?per_page=100&page=1")
@@ -140,7 +141,7 @@ def test_fetch_activity_reads_received_events(fake_gh):
 
 def test_fetch_activity_does_not_stop_at_a_short_page(fake_gh):
     # Seen on the real API: pages of 96, 100 and 81 events
-    fake_gh.route("api user -q", "octo")
+    fake_gh.route("api user$", {"login": "octo"})
     fake_gh.route("&page=1", _stars(96))
     fake_gh.route("&page=2", _stars(100))
     events, more = gh_data.fetch_activity(200)
@@ -149,7 +150,7 @@ def test_fetch_activity_does_not_stop_at_a_short_page(fake_gh):
 
 def test_fetch_activity_never_asks_past_what_github_keeps(fake_gh):
     # A fourth page is an HTTP 422, not an empty list
-    fake_gh.route("api user -q", "octo")
+    fake_gh.route("api user$", {"login": "octo"})
     fake_gh.route("&page=4", GhError("HTTP 422: pagination is limited"))
     fake_gh.route("received_events", lambda args: _stars(100))
     events, more = gh_data.fetch_activity(1000)
@@ -160,7 +161,7 @@ def test_fetch_activity_never_asks_past_what_github_keeps(fake_gh):
 
 def test_fetch_activity_is_newest_first_whatever_order_github_sends(fake_gh):
     # Seen on the real API: a 04:39 event listed above an 08:22 one
-    fake_gh.route("api user -q", "octo")
+    fake_gh.route("api user$", {"login": "octo"})
     fake_gh.route("received_events", [
         {"type": "WatchEvent", "repo": {"name": "o/a"}, "created_at": "2026-10-05T08:29:00Z"},
         {"type": "WatchEvent", "repo": {"name": "o/b"}, "created_at": "2026-10-05T04:39:00Z"},
@@ -171,7 +172,7 @@ def test_fetch_activity_is_newest_first_whatever_order_github_sends(fake_gh):
 
 
 def test_fetch_activity_empty_page_means_no_more(fake_gh):
-    fake_gh.route("api user -q", "octo")
+    fake_gh.route("api user$", {"login": "octo"})
     fake_gh.route("&page=1", _stars(40))
     fake_gh.route("&page=2", [])
     events, more = gh_data.fetch_activity(200)
@@ -311,7 +312,7 @@ def test_parse_event_records_what_it_is_about():
 
 
 def test_fetch_activity_fills_titles(fake_gh, graphql):
-    fake_gh.route("api user -q", "octo")
+    fake_gh.route("api user$", {"login": "octo"})
     fake_gh.route("received_events", [{
         "type": "PullRequestEvent", "repo": {"name": "o/r"},
         "payload": {"action": "opened", "number": 3, "pull_request": {"number": 3}},
@@ -322,7 +323,7 @@ def test_fetch_activity_fills_titles(fake_gh, graphql):
 
 
 def test_a_failing_later_page_keeps_the_pages_already_read(fake_gh):
-    fake_gh.route("api user -q", "octo")
+    fake_gh.route("api user$", {"login": "octo"})
     fake_gh.route("&page=2", GhError("HTTP 502"))
     fake_gh.route("&page=1", [{"id": str(i), "type": "WatchEvent"} for i in range(100)])
     events, more = gh_data.fetch_activity(300)
@@ -331,7 +332,7 @@ def test_a_failing_later_page_keeps_the_pages_already_read(fake_gh):
 
 
 def test_a_failing_first_page_is_an_error(fake_gh):
-    fake_gh.route("api user -q", "octo")
+    fake_gh.route("api user$", {"login": "octo"})
     fake_gh.route("received_events", GhError("HTTP 401"))
     with pytest.raises(GhError):
         gh_data.fetch_activity(100)
@@ -339,7 +340,7 @@ def test_a_failing_first_page_is_an_error(fake_gh):
 
 def test_an_event_on_two_pages_is_listed_once(fake_gh):
     # A new event between requests shifts the last of page 1 onto page 2
-    fake_gh.route("api user -q", "octo")
+    fake_gh.route("api user$", {"login": "octo"})
     fake_gh.route("&page=1", [{"id": str(i), "type": "WatchEvent"} for i in range(100)])
     fake_gh.route("&page=2", [{"id": "99", "type": "WatchEvent"}, {"id": "100", "type": "WatchEvent"}])
     events, _ = gh_data.fetch_activity(200)

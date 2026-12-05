@@ -766,8 +766,8 @@ def can_change_items(repo: str) -> bool:
     changes without an error when you can't. True when GitHub doesn't say
     (signed out of nothing, an old server): then the change itself tells."""
     try:
-        raw = _run_gh(["api", f"repos/{repo}", "--jq", ".permissions"])
-        perms = json.loads(raw) if raw.strip() else None
+        raw = _run_gh(["api", f"repos/{repo}"])
+        perms = _dig(json.loads(raw), "permissions") if raw.strip() else None
     except (GhError, ValueError):
         return True
     if not isinstance(perms, dict):
@@ -1523,6 +1523,43 @@ def _api_json(args: list[str], repo: Optional[str]) -> list | dict:
     return json.loads(raw)
 
 
+# ── Shaping replies (what jq filters did, #146) ───────────────────────
+#
+# The API calls used to pass gh a jq filter (`-q`) to pick fields out of
+# the reply. gh_http can't run jq, so each reply is now shaped here into
+# the same dicts the filter made, and the code reading them is unchanged.
+# Like jq, a missing field is None; unlike jq, a missing list is empty
+# rather than an error.
+
+
+def _dig(obj, *keys):
+    """``obj.a.b.c`` as jq reads it: None as soon as something is missing."""
+    for key in keys:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(key)
+    return obj
+
+
+def _each(obj, key: str | None = None) -> list[dict]:
+    """jq's ``.[]`` (or ``.key[]``): the dicts in the list, or none."""
+    seq = _dig(obj, key) if key else obj
+    return [x for x in seq if isinstance(x, dict)] if isinstance(seq, list) else []
+
+
+def _commit_fields(c: dict) -> dict:
+    """{sha, message, author, date, url} of a REST commit."""
+    return {"sha": c.get("sha"), "message": _dig(c, "commit", "message"),
+            "author": _dig(c, "commit", "author", "name"),
+            "date": _dig(c, "commit", "author", "date"), "url": c.get("html_url")}
+
+
+def _asset_fields(a: dict) -> dict:
+    return {"id": a.get("id"), "name": a.get("name"), "size": a.get("size"),
+            "downloads": a.get("download_count"), "updated": a.get("updated_at"),
+            "url": a.get("browser_download_url")}
+
+
 @dataclass
 class Branch:
     """A git branch with its latest commit info."""
@@ -1644,13 +1681,10 @@ def fetch_branches(repo: Optional[str], limit: int = 100) -> list[Branch]:
 def _fetch_commit_info(repo: Optional[str], sha: str) -> dict:
     """Fetch commit message, author, date for a single SHA."""
     try:
-        row = _api_json(
-            [f"repos/{{owner}}/{{repo}}/commits/{sha}",
-             "-q", "{message: .commit.message, author: .commit.author.name, date: .commit.author.date}"],
-            repo,
-        )
+        row = _api_json([f"repos/{{owner}}/{{repo}}/commits/{sha}"], repo)
         if isinstance(row, dict):
-            return row
+            c = _commit_fields(row)
+            return {"message": c["message"], "author": c["author"], "date": c["date"]}
     except GhError:
         pass
     return {}
@@ -1717,7 +1751,8 @@ def fetch_default_branch(repo: Optional[str]) -> str:
     if repo and repo in _default_branches:
         return _default_branches[repo]
     try:
-        name = _api(["repos/{owner}/{repo}", "-q", ".default_branch"], repo).strip()
+        name = _dig(_api_json(["repos/{owner}/{repo}"], repo), "default_branch") or ""
+        name = name.strip() if isinstance(name, str) else ""
     except GhError:
         return ""
     if repo and name:
@@ -1736,11 +1771,10 @@ def fetch_commits(repo: Optional[str], branch: str = "", limit: int = 100) -> li
     if branch:
         endpoint += f"?sha={branch}"
     endpoint += f"&per_page={limit}" if branch else f"?per_page={limit}"
-    rows = _api_json([endpoint, "-q",
-                      f"[.[] | {{sha, message: .commit.message, author: .commit.author.name, date: .commit.author.date, url: .html_url}}]"],
-                     repo)
-    if not isinstance(rows, list):
+    reply = _api_json([endpoint], repo)
+    if not isinstance(reply, list):
         return []
+    rows = [_commit_fields(c) for c in _each(reply)]
     # Without a branch GitHub lists the default branch; name it for the column.
     branch_name = branch or (fetch_default_branch(repo) if rows else "")
     commits: list[Commit] = []
@@ -1902,13 +1936,16 @@ def fetch_all_branch_commits(repo: Optional[str], limit: int = 100) -> tuple[lis
 
 def fetch_commit_detail(repo: Optional[str], sha: str) -> Commit:
     """Fetch full commit detail including file changes."""
-    row = _api_json(
-        [f"repos/{{owner}}/{{repo}}/commits/{sha}",
-         "-q", "{sha, message: .commit.message, author: .commit.author.name, date: .commit.author.date, url: .html_url, additions: .stats.additions, deletions: .stats.deletions, files: [.files[] | {filename, status, additions, deletions}]}"],
-        repo,
-    )
-    if not isinstance(row, dict):
+    raw = _api_json([f"repos/{{owner}}/{{repo}}/commits/{sha}"], repo)
+    if not isinstance(raw, dict):
         return Commit(sha=sha, short_sha=sha[:8], message="", author="", date="")
+    row = {**_commit_fields(raw),
+           "sha": raw.get("sha") or sha,
+           "additions": _dig(raw, "stats", "additions"),
+           "deletions": _dig(raw, "stats", "deletions"),
+           "files": [{"filename": f.get("filename"), "status": f.get("status"),
+                      "additions": f.get("additions"), "deletions": f.get("deletions")}
+                     for f in _each(raw, "files")]}
     msg = row.get("message", "")
     return Commit(
         sha=row.get("sha", sha),
@@ -1945,13 +1982,10 @@ TAG_DEFAULT_COLUMNS = ["tag", "commit"]
 
 def fetch_tags(repo: Optional[str], limit: int = 100) -> list[Tag]:
     """Fetch tags for the repo."""
-    rows = _api_json(
-        [f"repos/{{owner}}/{{repo}}/tags?per_page={limit}",
-         "-q", "[.[] | {name, sha: .commit.sha}]"],
-        repo,
-    )
-    if not isinstance(rows, list):
+    reply = _api_json([f"repos/{{owner}}/{{repo}}/tags?per_page={limit}"], repo)
+    if not isinstance(reply, list):
         return []
+    rows = [{"name": t.get("name"), "sha": _dig(t, "commit", "sha")} for t in _each(reply)]
     tags: list[Tag] = []
     for row in rows:
         sha = row.get("sha", "")
@@ -2062,27 +2096,20 @@ def _parse_assets(rows: object, release_tag: str = "") -> list[ReleaseAsset]:
     return assets
 
 
-# Shape of a single asset, shared by the releases list and the per-release fetch.
-_ASSET_FIELDS = (
-    "{id, name, size, downloads: .download_count, "
-    "updated: .updated_at, url: .browser_download_url}"
-)
-
-
 def fetch_releases(repo: Optional[str], limit: int = 30) -> list[Release]:
     """Fetch releases for the repo, including each one's assets.
 
     Assets come back inline on the releases endpoint, so the download counts
     cost no extra API call.
     """
-    rows = _api_json(
-        [f"repos/{{owner}}/{{repo}}/releases?per_page={limit}",
-         "-q", "[.[] | {tag: .tag_name, name, draft, prerelease, created: .created_at, "
-               f"url: .html_url, body: .body, id, assets: [.assets[] | {_ASSET_FIELDS}]}}]"],
-        repo,
-    )
-    if not isinstance(rows, list):
+    reply = _api_json([f"repos/{{owner}}/{{repo}}/releases?per_page={limit}"], repo)
+    if not isinstance(reply, list):
         return []
+    rows = [{"tag": r.get("tag_name"), "name": r.get("name"), "draft": r.get("draft"),
+             "prerelease": r.get("prerelease"), "created": r.get("created_at"),
+             "url": r.get("html_url"), "body": r.get("body"), "id": r.get("id"),
+             "assets": [_asset_fields(a) for a in _each(r, "assets")]}
+            for r in _each(reply)]
     releases: list[Release] = []
     for row in rows:
         tag = row.get("tag", "")
@@ -2104,11 +2131,9 @@ def fetch_release_assets(
     repo: Optional[str], release_id: int, release_tag: str = "", limit: int = 100
 ) -> list[ReleaseAsset]:
     """Fetch the assets of a single release, newest download counts included."""
-    rows = _api_json(
-        [f"repos/{{owner}}/{{repo}}/releases/{release_id}/assets?per_page={limit}",
-         "-q", f"[.[] | {_ASSET_FIELDS}]"],
-        repo,
-    )
+    reply = _api_json([f"repos/{{owner}}/{{repo}}/releases/{release_id}/assets?per_page={limit}"],
+                      repo)
+    rows = [_asset_fields(a) for a in _each(reply)]
     # Most-downloaded first: the count is the reason for opening this view, so the
     # answer should be the row you land on rather than something to hunt for.
     return sorted(_parse_assets(rows, release_tag),
@@ -2152,13 +2177,14 @@ WORKFLOW_DEFAULT_COLUMNS = ["name", "status", "result", "branch", "date"]
 
 def fetch_workflow_runs(repo: Optional[str], limit: int = 30) -> list[WorkflowRun]:
     """Fetch recent workflow runs for the repo."""
-    rows = _api_json(
-        [f"repos/{{owner}}/{{repo}}/actions/runs?per_page={limit}",
-         "-q", "[.workflow_runs[] | {name, status, conclusion, branch: .head_branch, event, created: .created_at, url: .html_url, number: .run_number, id}]"],
-        repo,
-    )
-    if not isinstance(rows, list):
+    reply = _api_json([f"repos/{{owner}}/{{repo}}/actions/runs?per_page={limit}"], repo)
+    if not isinstance(reply, dict):
         return []
+    rows = [{"name": r.get("name"), "status": r.get("status"), "conclusion": r.get("conclusion"),
+             "branch": r.get("head_branch"), "event": r.get("event"),
+             "created": r.get("created_at"), "url": r.get("html_url"),
+             "number": r.get("run_number"), "id": r.get("id")}
+            for r in _each(reply, "workflow_runs")]
     runs: list[WorkflowRun] = []
     for row in rows:
         runs.append(WorkflowRun(
@@ -2219,13 +2245,13 @@ ARTIFACT_DEFAULT_COLUMNS = ["name", "size", "expired", "date"]
 
 def fetch_run_artifacts(repo: Optional[str], run_id: int, limit: int = 100) -> list[Artifact]:
     """Fetch the artifacts produced by a single workflow run."""
-    rows = _api_json(
-        [f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/artifacts?per_page={limit}",
-         "-q", "[.artifacts[] | {id, name, size: .size_in_bytes, expired, created: .created_at}]"],
-        repo,
-    )
-    if not isinstance(rows, list):
+    reply = _api_json([f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/artifacts?per_page={limit}"],
+                      repo)
+    if not isinstance(reply, dict):
         return []
+    rows = [{"id": a.get("id"), "name": a.get("name"), "size": a.get("size_in_bytes"),
+             "expired": a.get("expired"), "created": a.get("created_at")}
+            for a in _each(reply, "artifacts")]
     artifacts: list[Artifact] = []
     for row in rows:
         artifacts.append(Artifact(
@@ -2306,13 +2332,12 @@ WORKFLOW_DEF_DEFAULT_COLUMNS = ["name", "state", "path"]
 
 def fetch_workflows(repo: Optional[str], limit: int = 100) -> list[Workflow]:
     """Fetch the workflow definitions (files) configured for the repo."""
-    rows = _api_json(
-        [f"repos/{{owner}}/{{repo}}/actions/workflows?per_page={limit}",
-         "-q", "[.workflows[] | {id, name, path, state, url: .html_url}]"],
-        repo,
-    )
-    if not isinstance(rows, list):
+    reply = _api_json([f"repos/{{owner}}/{{repo}}/actions/workflows?per_page={limit}"], repo)
+    if not isinstance(reply, dict):
         return []
+    rows = [{"id": w.get("id"), "name": w.get("name"), "path": w.get("path"),
+             "state": w.get("state"), "url": w.get("html_url")}
+            for w in _each(reply, "workflows")]
     workflows: list[Workflow] = []
     for row in rows:
         workflows.append(Workflow(
@@ -2430,13 +2455,10 @@ def fetch_environments(repo: Optional[str]) -> list[str]:
     than a dead end.
     """
     try:
-        rows = _api_json(
-            ["repos/{owner}/{repo}/environments", "-q", "[.environments[].name]"],
-            repo,
-        )
+        reply = _api_json(["repos/{owner}/{repo}/environments"], repo)
     except GhError:
         return []
-    return [str(r) for r in rows] if isinstance(rows, list) else []
+    return [str(e.get("name")) for e in _each(reply, "environments")]
 
 
 def fetch_dispatch_spec(
@@ -2558,8 +2580,6 @@ def _compare_commits(rows, branch: str) -> list["Commit"]:
     return commits
 
 
-_COMPARE_COMMIT_FIELDS = ("{sha: .sha, message: .commit.message, author: .commit.author.name,"
-                          " date: .commit.author.date, url: .html_url}")
 
 
 def fetch_compare(repo: Optional[str], base: str, head: str) -> CompareResult:
@@ -2573,16 +2593,15 @@ def fetch_compare(repo: Optional[str], base: str, head: str) -> CompareResult:
     # NOTE: the path must be repos/{owner}/{repo}/compare/... — the slash
     # before "compare" is required or the API 404s.
     path = f"repos/{{owner}}/{{repo}}/compare/{_compare_ref(base)}...{_compare_ref(head)}"
-    row = _api_json(
-        [path, "-q",
-         "{ahead: .ahead_by, behind: .behind_by, url: .html_url, "
-         f"commits: [.commits[] | {_COMPARE_COMMIT_FIELDS}], "
-         "files: [(.files // [])[] | {filename, status, additions, deletions, patch, "
-         "previous_filename, blob_url}]}"],
-        repo,
-    )
-    if not isinstance(row, dict):
+    raw = _api_json([path], repo)
+    if not isinstance(raw, dict):
         return CompareResult(base=base, head=head, loaded=True)
+    _file_keys = ("filename", "status", "additions", "deletions", "patch",
+                  "previous_filename", "blob_url")
+    row = {"ahead": raw.get("ahead_by"), "behind": raw.get("behind_by"),
+           "url": raw.get("html_url"),
+           "commits": [_commit_fields(c) for c in _each(raw, "commits")],
+           "files": [{k: f.get(k) for k in _file_keys} for f in _each(raw, "files")]}
     result = CompareResult(
         base=base,
         head=head,
@@ -2597,11 +2616,11 @@ def fetch_compare(repo: Optional[str], base: str, head: str) -> CompareResult:
         # GitHub lists only what head adds; what base has that head lacks is
         # the same comparison the other way round.
         back = _api_json(
-            [f"repos/{{owner}}/{{repo}}/compare/{_compare_ref(head)}...{_compare_ref(base)}",
-             "-q", f"[.commits[] | {_COMPARE_COMMIT_FIELDS}]"],
+            [f"repos/{{owner}}/{{repo}}/compare/{_compare_ref(head)}...{_compare_ref(base)}"],
             repo,
         )
-        result.behind_commits = _compare_commits(back, base)
+        result.behind_commits = _compare_commits(
+            [_commit_fields(c) for c in _each(back, "commits")], base)
     if repo:
         try:
             result.pull = fetch_open_pull(repo, base, head)
@@ -2629,7 +2648,7 @@ def fetch_open_pull(repo: str, base: str, head: str) -> Optional[ComparePull]:
 def is_branch(repo: str, ref: str) -> Optional[bool]:
     """Whether ``ref`` is a branch of ``repo``; None if GitHub couldn't be asked."""
     try:
-        _run_gh(["api", f"repos/{repo}/git/ref/heads/{_compare_ref(ref)}", "-q", ".ref"])
+        _run_gh(["api", f"repos/{repo}/git/ref/heads/{_compare_ref(ref)}", "--silent"])
     except GhError as exc:
         return False if "404" in str(exc) else None
     return True
@@ -2738,11 +2757,11 @@ def fetch_commit_files(repo: Optional[str], sha: str) -> list[ChangedFile]:
     files: list[ChangedFile] = []
     per_page = 100
     for page in range(1, MAX_CHANGED_FILES // per_page + 1):
-        rows = _api_json(
-            [f"repos/{{owner}}/{{repo}}/commits/{sha}?per_page={per_page}&page={page}",
-             "-q", ".files // []"],
-            repo,
-        )
+        reply = _api_json(
+            [f"repos/{{owner}}/{{repo}}/commits/{sha}?per_page={per_page}&page={page}"], repo)
+        if not isinstance(reply, dict):
+            break
+        rows = _dig(reply, "files") or []
         if not isinstance(rows, list):
             break
         files.extend(_changed_file(r) for r in rows if isinstance(r, dict))
@@ -2970,8 +2989,9 @@ def fetch_readme_path(repo: str) -> str | None:
     ``docs/README.rst``, ``.github/README.md``…), as GitHub picks it for the
     repository's page; None when it has none."""
     try:
-        # Only the path: the reply also carries the whole file, base64.
-        path = _api([f"repos/{repo}/readme", "-q", ".path"], None).strip()
+        # Only the path is wanted; the reply also carries the whole file, base64.
+        path = _dig(_api_json([f"repos/{repo}/readme"], None), "path")
+        path = path.strip() if isinstance(path, str) else ""
     except GhError as exc:
         if _is_not_found(exc):
             return None
@@ -3217,18 +3237,17 @@ def _build_id_from_url(url: str) -> int:
 def _fetch_pages_builds_legacy(repo: Optional[str], limit: int) -> list[PagesBuild]:
     """Publish history from ``pages/builds`` — empty for Actions-built sites."""
     try:
-        rows = _api_json(
-            [f"repos/{{owner}}/{{repo}}/pages/builds?per_page={limit}",
-             "-q", "[.[] | {url, status, commit, pusher: .pusher.login, "
-                   "created: .created_at, duration, error: .error.message}]"],
-            repo,
-        )
+        reply = _api_json([f"repos/{{owner}}/{{repo}}/pages/builds?per_page={limit}"], repo)
     except GhError as exc:
         if _is_not_found(exc):
             return []
         raise
-    if not isinstance(rows, list):
+    if not isinstance(reply, list):
         return []
+    rows = [{"url": b.get("url"), "status": b.get("status"), "commit": b.get("commit"),
+             "pusher": _dig(b, "pusher", "login"), "created": b.get("created_at"),
+             "duration": b.get("duration"), "error": _dig(b, "error", "message")}
+            for b in _each(reply)]
     return [
         PagesBuild(
             id=_build_id_from_url(row.get("url", "") or ""),
@@ -3249,16 +3268,12 @@ def _fetch_pages_builds_legacy(repo: Optional[str], limit: int) -> list[PagesBui
 def _deployment_state(repo: Optional[str], deployment_id: int) -> str:
     """Latest state of one deployment (success / failure / in_progress / …)."""
     try:
-        rows = _api_json(
-            [f"repos/{{owner}}/{{repo}}/deployments/{deployment_id}/statuses?per_page=1",
-             "-q", "[.[] | .state]"],
-            repo,
-        )
+        reply = _api_json(
+            [f"repos/{{owner}}/{{repo}}/deployments/{deployment_id}/statuses?per_page=1"], repo)
     except GhError:
         return ""
-    if isinstance(rows, list) and rows:
-        return str(rows[0])
-    return ""
+    statuses = _each(reply)
+    return str(statuses[0].get("state")) if statuses else ""
 
 
 def _fetch_pages_deployments(repo: Optional[str], limit: int) -> list[PagesBuild]:
@@ -3269,18 +3284,17 @@ def _fetch_pages_deployments(repo: Optional[str], limit: int) -> list[PagesBuild
     way branch commit info is.
     """
     try:
-        rows = _api_json(
-            [f"repos/{{owner}}/{{repo}}/deployments?environment=github-pages&per_page={limit}",
-             "-q", "[.[] | {id, sha, creator: .creator.login, created: .created_at}]"],
-            repo,
-        )
+        reply = _api_json(
+            [f"repos/{{owner}}/{{repo}}/deployments?environment=github-pages&per_page={limit}"],
+            repo)
     except GhError as exc:
         if _is_not_found(exc):
             return []
         raise
-    if not isinstance(rows, list):
+    if not isinstance(reply, list):
         return []
-    rows = [row for row in rows if isinstance(row, dict)]
+    rows = [{"id": d.get("id"), "sha": d.get("sha"), "creator": _dig(d, "creator", "login"),
+             "created": d.get("created_at")} for d in _each(reply)]
     states = [""] * len(rows)
     if rows:
         with ThreadPoolExecutor(max_workers=min(8, len(rows))) as pool:
@@ -3393,14 +3407,12 @@ def fetch_pages_files(
     """
     if site is None or not site.source_branch:
         return []
-    row = _api_json(
-        [f"repos/{{owner}}/{{repo}}/git/trees/{site.source_branch}?recursive=1",
-         "-q", '[.tree[] | select(.type == "blob") | {path, size}]'],
-        repo,
-    )
+    reply = _api_json(
+        [f"repos/{{owner}}/{{repo}}/git/trees/{site.source_branch}?recursive=1"], repo)
     # A tree over ~100k entries comes back truncated. No Pages site is that
     # large in practice, and the API offers no continuation for it.
-    entries = [e for e in row if isinstance(e, dict)] if isinstance(row, list) else []
+    entries = [{"path": e.get("path"), "size": e.get("size")}
+               for e in _each(reply, "tree") if e.get("type") == "blob"]
     prefix = site.source_path.strip("/")
     root = site.url.rstrip("/") + "/"
     nojekyll = f"{prefix}/.nojekyll".lstrip("/")
@@ -3448,7 +3460,12 @@ def current_login() -> str:
     """The signed-in user's GitHub login, looked up once and cached."""
     global _login
     if _login is None:
-        login = _run_gh(["api", "user", "-q", ".login"]).strip()
+        raw = _run_gh(["api", "user"])
+        try:
+            login = _dig(json.loads(raw), "login") if raw.strip() else ""
+        except ValueError:
+            login = ""
+        login = login.strip() if isinstance(login, str) else ""
         if not login:
             raise GhError("Couldn't tell who is signed in to gh. Run `gh auth login`.")
         _login = login

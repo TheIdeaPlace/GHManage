@@ -73,9 +73,9 @@ def test_file_history_asks_for_the_path_on_the_ref(fake_gh):
 
 
 def test_one_files_changes_in_a_commit(fake_gh):
-    fake_gh.route("commits/abc?per_page=100&page=1", [
+    fake_gh.route("commits/abc?per_page=100&page=1", {"sha": "abc", "files": [
         {"filename": "a.py", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b"},
-        {"filename": "b.py", "status": "added"}])
+        {"filename": "b.py", "status": "added"}]})
     assert gh_data.fetch_commit_file("o/r", "abc", "a.py").patch.startswith("@@")
     assert gh_data.fetch_commit_file("o/r", "abc", "c.py") is None
 

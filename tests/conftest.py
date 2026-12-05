@@ -34,7 +34,9 @@ class FakeGh:
     """Stands in for the gh CLI.
 
     ``route(match, reply)`` registers a reply for any call whose arguments,
-    joined with spaces, contain ``match``. The reply is a string, something
+    joined with spaces, contain ``match`` — or, when ``match`` ends in "$",
+    are exactly what comes before it ("api user$" is `gh api user` and not
+    `gh api users/x/events`). The reply is a string, something
     JSON-serialisable, an exception to raise, or a callable taking the args.
     Routes are tried in the order added, then the fallbacks. A call nothing
     matches fails the test. Every call is kept in ``calls``.
@@ -55,7 +57,7 @@ class FakeGh:
         self.stdin.append(stdin)
         joined = " ".join(args)
         for match, reply in self.routes + self.fallbacks:
-            if match in joined:
+            if (joined == match[:-1]) if match.endswith("$") else (match in joined):
                 if callable(reply) and not isinstance(reply, BaseException):
                     reply = reply(args)
                 if isinstance(reply, BaseException):
@@ -66,6 +68,9 @@ class FakeGh:
         raise AssertionError(f"unexpected gh call: gh {joined}")
 
     def called_with(self, fragment: str) -> list[list[str]]:
+        """The calls ``fragment`` would route (so "$" means exactly)."""
+        if fragment.endswith("$"):
+            return [c for c in self.calls if " ".join(c) == fragment[:-1]]
         return [c for c in self.calls if fragment in " ".join(c)]
 
 

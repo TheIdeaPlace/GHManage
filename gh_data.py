@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1384,13 +1385,46 @@ def fetch_shared_repos(limit: int = 100, orgs=()) -> list[RepoEntry]:
 # repo (lower-cased) -> its parent, or None for "not a fork", once a session.
 # Every issue and pull request load asks, and the answer almost never changes;
 # asking cost a whole gh call (~400 ms) each time. Only answers GitHub actually
-# gave are kept: a failed lookup is asked again next time.
+# gave are kept: a failed lookup is asked again next time. Lookups run on
+# worker threads while an account switch may forget everything, so the lock
+# and the generation keep an answer asked for under the old account out.
 _repo_parents: dict[str, Optional[str]] = {}
+_repo_parents_gen = 0
+_repo_parents_lock = threading.Lock()
+_UNKNOWN = object()
 
 
-def forget_repo_parents() -> None:
-    """Drop the remembered fork answers (another account may see differently)."""
-    _repo_parents.clear()
+def forget_repo_parents(repo: str = "") -> None:
+    """Drop the remembered fork answers: all of them (another account may see
+    differently), or with ``repo``, any that name it as the fork or the parent
+    (it was deleted, and GitHub rearranges its forks)."""
+    global _repo_parents_gen
+    with _repo_parents_lock:
+        _repo_parents_gen += 1
+        if not repo:
+            _repo_parents.clear()
+            return
+        gone = repo.lower()
+        for key, parent in list(_repo_parents.items()):
+            if key == gone or (parent or "").lower() == gone:
+                del _repo_parents[key]
+
+
+def known_parent(repo: Optional[str]) -> tuple[bool, Optional[str]]:
+    """(True, parent or None) when ``repo``'s fork answer is already known this
+    session, else (False, None). Never asks GitHub."""
+    if not repo:
+        return False, None
+    with _repo_parents_lock:
+        found = _repo_parents.get(repo.lower(), _UNKNOWN)
+    return (False, None) if found is _UNKNOWN else (True, found)
+
+
+def _keep_parent(key: str, parent: Optional[str], gen: int) -> Optional[str]:
+    with _repo_parents_lock:
+        if gen == _repo_parents_gen:
+            _repo_parents[key] = parent
+    return parent
 
 
 def parent_repo(repo: Optional[str]) -> Optional[str]:
@@ -1403,8 +1437,11 @@ def parent_repo(repo: Optional[str]) -> Optional[str]:
     if not repo:
         return None
     key = repo.lower()
-    if key in _repo_parents:
-        return _repo_parents[key]
+    with _repo_parents_lock:
+        found = _repo_parents.get(key, _UNKNOWN)
+        gen = _repo_parents_gen
+    if found is not _UNKNOWN:
+        return found
     try:
         out = _run_gh(["repo", "view", repo, "--json", "isFork,parent"])
     except GhError:
@@ -1416,16 +1453,14 @@ def parent_repo(repo: Optional[str]) -> Optional[str]:
     if not isinstance(data, dict):
         return None
     if not data.get("isFork"):
-        _repo_parents[key] = None
-        return None
+        return _keep_parent(key, None, gen)
     parent = data.get("parent")
     if isinstance(parent, dict):
         owner = parent.get("owner", {})
         owner_login = owner.get("login") if isinstance(owner, dict) else None
         name = parent.get("name")
         if owner_login and name:
-            _repo_parents[key] = f"{owner_login}/{name}"
-            return _repo_parents[key]
+            return _keep_parent(key, f"{owner_login}/{name}", gen)
     return None
 
 
@@ -4234,6 +4269,7 @@ def delete_repo(repo: str) -> None:
                           '"delete_repo" scope, or for a fine-grained token, write access '
                           "to the repository's Administration.")
         raise
+    forget_repo_parents(repo)
 
 
 def set_archived(repo: str, archived: bool) -> None:

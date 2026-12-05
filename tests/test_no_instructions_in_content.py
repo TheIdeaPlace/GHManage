@@ -22,6 +22,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import gh_data
+
 import alertview
 import codeview
 import diffview
@@ -169,7 +171,7 @@ ISSUES = [
                                   ghviewer.VIEW_SEARCH_ISSUES])
 def test_issue_details_name_no_keys(item, view):
     f = _frame(items=[item], view_mode=view)
-    f.__dict__["_fork_parent"] = {"o/fork": "up/r"}
+    gh_data._repo_parents["o/fork"] = "up/r"
     Frame._show_issue_details(f, 0)
     text = f.details_text.value
     assert text.startswith(f"#{item.number} ")

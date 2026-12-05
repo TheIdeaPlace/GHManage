@@ -227,7 +227,7 @@ def test_enter_on_a_search_result_opens_it_in_its_repo():
     f._open_repo_from_list = lambda repo, it: f.events.append((repo, it.number))
     f._set_pending_target = lambda *a: Frame._set_pending_target(f, *a)
     f._open_item_checked = lambda it, parent, *a: Frame._open_item_checked(f, it, parent, *a)
-    f._fork_parent = {"nvaccess/nvda": None}   # known not to be a fork
+    gh_data._repo_parents["nvaccess/nvda"] = None   # known not to be a fork
     Frame._open_item_here(f, item)
     assert f.events == [("nvaccess/nvda", 9)]
     assert f._pending_target == (4, ghviewer.VIEW_ISSUES, "item", "9")
@@ -245,7 +245,7 @@ def test_an_item_in_a_fork_says_why_it_can_t_open_here(monkeypatch):
     f._tell = lambda msg, *a, **k: told.append(msg)
     f._open_repo_from_list = lambda *a: pytest.fail("not in the fork's issues")
     f._open_item_checked = lambda it, parent, *a: Frame._open_item_checked(f, it, parent, *a)
-    f._fork_parent = {"me/fork": "up/r"}
+    gh_data._repo_parents["me/fork"] = "up/r"
     Frame._open_item_here(f, item)
     assert opened == []
     assert told == ["#9 is in me/fork, a fork; GHManage shows that repository's issues "

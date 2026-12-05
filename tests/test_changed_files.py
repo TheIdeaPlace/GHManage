@@ -73,15 +73,20 @@ def test_pr_files_refuse_an_address_that_is_not_a_pull_request(fake_gh):
 
 
 def test_commit_files_page_past_the_first_hundred(fake_gh):
-    fake_gh.route("commits/abc?per_page=100&page=1", [_api_file(f"f{i}") for i in range(100)])
-    fake_gh.route("commits/abc?per_page=100&page=2", [_api_file("z", status="removed")])
+    # The whole commit comes back each time; only its files change page by page.
+    fake_gh.route("commits/abc?per_page=100&page=1",
+                  {"sha": "abc", "files": [_api_file(f"f{i}") for i in range(100)]})
+    fake_gh.route("commits/abc?per_page=100&page=2",
+                  {"sha": "abc", "files": [_api_file("z", status="removed")]})
     files = gh_data.fetch_commit_files("o/r", "abc")
     assert len(files) == 101 and files[-1].status_display == "Deleted"
     assert fake_gh.calls[0][:2] == ["api", "repos/o/r/commits/abc?per_page=100&page=1"]
 
 
-def test_commit_files_of_a_commit_with_none(fake_gh):
-    fake_gh.route("commits/abc", "")
+@pytest.mark.parametrize("reply", ["", {"sha": "abc", "files": []}, {"sha": "abc"},
+                                   {"sha": "abc", "files": None}])
+def test_commit_files_of_a_commit_with_none(fake_gh, reply):
+    fake_gh.route("commits/abc", reply)
     assert gh_data.fetch_commit_files("o/r", "abc") == []
 
 

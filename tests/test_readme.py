@@ -15,10 +15,16 @@ from gh_data import GhError, RepoFile
 
 
 def test_the_readme_is_where_github_says(fake_gh):
-    fake_gh.route("repos/o/r/readme", "docs/README.md\n")
+    fake_gh.route("repos/o/r/readme", {"name": "README.md", "path": "docs/README.md",
+                                       "encoding": "base64", "content": "SGVsbG8K"})
     assert gh_data.fetch_readme_path("o/r") == "docs/README.md"
-    # Only the path, not the file's content that comes with it.
-    assert fake_gh.calls == [["api", "repos/o/r/readme", "-q", ".path"]]
+    assert fake_gh.calls == [["api", "repos/o/r/readme"]]
+
+
+@pytest.mark.parametrize("reply", [{"name": "README.md"}, {"path": ""}, [], ""])
+def test_a_reply_without_a_path_is_none(fake_gh, reply):
+    fake_gh.route("repos/o/r/readme", reply)
+    assert gh_data.fetch_readme_path("o/r") is None
 
 
 def test_a_repository_without_one(fake_gh):

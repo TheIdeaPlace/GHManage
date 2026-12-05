@@ -55,8 +55,9 @@ def test_build_id_from_url(url, build_id):
 
 def test_legacy_builds_are_used_when_present(fake_gh):
     fake_gh.route("pages/builds", [{"url": "https://api/x/builds/7", "status": "built",
-                                    "commit": "e" * 40, "pusher": "me", "created": "2026-01-01T10:20:30Z",
-                                    "duration": 4500, "error": None}])
+                                    "commit": "e" * 40, "pusher": {"login": "me", "id": 1},
+                                    "created_at": "2026-01-01T10:20:30Z",
+                                    "duration": 4500, "error": {"message": None}}])
     [b] = gh_data.fetch_pages_builds("o/r")
     assert (b.id, b.kind, b.error) == (7, "build", "")
     assert b.url == f"https://github.com/o/r/commit/{'e' * 40}"
@@ -68,11 +69,11 @@ def test_legacy_builds_are_used_when_present(fake_gh):
 
 def test_actions_site_falls_back_to_deployments(fake_gh):
     fake_gh.route("pages/builds", [])
-    fake_gh.route("deployments/1/statuses", ["success"])
+    fake_gh.route("deployments/1/statuses", [{"state": "success", "id": 9}])
     fake_gh.route("deployments/2/statuses", GhError("boom"))
     fake_gh.route("environment=github-pages", [
-        {"id": 1, "sha": "a1", "creator": "bot", "created": "2026-02-01"},
-        {"id": 2, "sha": "b2", "creator": "bot", "created": "2026-01-01"},
+        {"id": 1, "sha": "a1", "creator": {"login": "bot"}, "created_at": "2026-02-01"},
+        {"id": 2, "sha": "b2", "creator": {"login": "bot"}, "created_at": "2026-01-01"},
         "junk",
     ])
     first, second = gh_data.fetch_pages_builds("o/r")
@@ -112,7 +113,12 @@ def test_served_as(path, jekyll, served):
 
 
 def _tree(*paths):
-    return [{"path": p, "size": 10} for p in paths]
+    """A recursive git tree as GitHub gives it: folders as well as files."""
+    folders = {p.rsplit("/", 1)[0] for p in paths if "/" in p}
+    return {"sha": "t", "truncated": False, "tree": [
+        *({"path": f, "type": "tree", "mode": "040000", "sha": "d"} for f in sorted(folders)),
+        *({"path": p, "type": "blob", "mode": "100644", "size": 10, "sha": "f"} for p in paths),
+    ]}
 
 
 def test_pages_files_for_jekyll_site_in_docs(fake_gh):

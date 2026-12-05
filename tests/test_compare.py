@@ -36,15 +36,22 @@ FILE = ChangedFile("a.py", additions=3, deletions=1, patch="@@ -1 +1 @@\n-a\n+b"
 
 
 def _rows(*shas):
-    return [{"sha": s * 40, "message": f"c{s}", "author": "me", "date": "d", "url": f"u/{s}"}
+    """Commits as GitHub's compare endpoint gives them."""
+    return [{"sha": s * 40, "html_url": f"u/{s}",
+             "commit": {"message": f"c{s}", "author": {"name": "me", "date": "d"}}}
             for s in shas]
+
+
+def _cmp(ahead=0, behind=0, commits=(), files=(), url=""):
+    """A comparison as GitHub gives it."""
+    return {"ahead_by": ahead, "behind_by": behind, "html_url": url, "status": "ahead",
+            "commits": list(commits), "files": list(files)}
 
 
 def test_commits_come_newest_first_with_what_a_commit_row_needs(fake_gh):
     fake_gh.route("pulls?", [])
     # GitHub lists them oldest first.
-    fake_gh.route("compare/main...dev", {"ahead": 2, "behind": 0, "url": "U",
-                                         "commits": _rows("a", "b"), "files": []})
+    fake_gh.route("compare/main...dev", _cmp(2, 0, _rows("a", "b"), url="U"))
     r = gh_data.fetch_compare("o/r", "main", "dev")
     assert [c.message for c in r.commits] == ["cb", "ca"]
     assert r.commits[0].short_sha == "b" * 8 and r.commits[0].branches == ["dev"]
@@ -53,8 +60,8 @@ def test_commits_come_newest_first_with_what_a_commit_row_needs(fake_gh):
 
 def test_behind_commits_are_read_the_other_way_round_only_when_there_are_any(fake_gh):
     fake_gh.route("pulls?", [])
-    fake_gh.route("compare/dev...main", _rows("c", "d"))
-    fake_gh.route("compare/main...dev", {"ahead": 0, "behind": 2, "commits": [], "files": []})
+    fake_gh.route("compare/dev...main", _cmp(2, 0, _rows("c", "d")))
+    fake_gh.route("compare/main...dev", _cmp(0, 2))
     r = gh_data.fetch_compare("o/r", "main", "dev")
     assert [c.message for c in r.behind_commits] == ["cd", "cc"]
     assert r.behind_commits[0].branches == ["main"]
@@ -62,16 +69,16 @@ def test_behind_commits_are_read_the_other_way_round_only_when_there_are_any(fak
     fake_gh.routes.clear()
     fake_gh.calls.clear()
     fake_gh.route("pulls?", [])
-    fake_gh.route("compare/main...dev", {"ahead": 1, "behind": 0, "commits": [], "files": []})
+    fake_gh.route("compare/main...dev", _cmp(1, 0))
     gh_data.fetch_compare("o/r", "main", "dev")
     assert not fake_gh.called_with("compare/dev...main")
 
 
 def test_files_keep_their_lines_and_a_rename_its_old_name(fake_gh):
     fake_gh.route("pulls?", [])
-    fake_gh.route("compare/", {"ahead": 1, "behind": 0, "commits": [], "files": [
+    fake_gh.route("compare/", _cmp(1, 0, files=[
         {"filename": "new.py", "status": "renamed", "additions": 1, "deletions": 0,
-         "patch": "@@ -1 +1 @@", "previous_filename": "old.py", "blob_url": "B"}]})
+         "patch": "@@ -1 +1 @@", "previous_filename": "old.py", "blob_url": "B"}]))
     f = gh_data.fetch_compare("o/r", "a", "b").files[0]
     assert (f.filename, f.previous_filename, f.patch, f.url) == (
         "new.py", "old.py", "@@ -1 +1 @@", "B")
@@ -79,14 +86,14 @@ def test_files_keep_their_lines_and_a_rename_its_old_name(fake_gh):
 
 def test_a_ref_is_escaped_but_keeps_its_slashes_and_owner(fake_gh):
     fake_gh.route("pulls?", [])
-    fake_gh.route("compare/", {"ahead": 0, "behind": 0, "commits": [], "files": []})
+    fake_gh.route("compare/", _cmp())
     gh_data.fetch_compare("o/r", "rel#1", "fork:feat/x y")
     assert fake_gh.calls[0][1] == "repos/o/r/compare/rel%231...fork:feat/x%20y"
 
 
 def test_the_comparison_survives_not_being_able_to_read_its_pull(fake_gh):
     fake_gh.route("pulls?", GhError("nope"))
-    fake_gh.route("compare/", {"ahead": 1, "behind": 0, "commits": [], "files": []})
+    fake_gh.route("compare/", _cmp(1, 0))
     r = gh_data.fetch_compare("o/r", "main", "dev")
     assert r.loaded and r.pull is None
 
@@ -384,12 +391,14 @@ def test_p_says_what_isnt_a_branch_instead_of_offering_the_form():
 
 
 def test_is_branch(fake_gh):
-    fake_gh.route("heads/yes", "refs/heads/yes")
+    fake_gh.route("heads/yes", "")       # --silent: an answer, nothing printed
     fake_gh.route("heads/tag", GhError("gh: Not Found (HTTP 404)"))
     fake_gh.route("heads/down", GhError("gh: server error (HTTP 502)"))
     assert gh_data.is_branch("o/r", "yes") is True
     assert gh_data.is_branch("o/r", "tag") is False
     assert gh_data.is_branch("o/r", "down") is None
+    # No jq filter: one would send the call back through gh.
+    assert fake_gh.calls[0] == ["api", "repos/o/r/git/ref/heads/yes", "--silent"]
 
 
 def test_whole_file_of_another_owners_head_says_so():

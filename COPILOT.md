@@ -71,6 +71,10 @@ UI thread via `wx.CallAfter`. Never touch wx widgets from a worker thread.
   GET fields as a sorted query, `--input -`, `-H`, `-i`, `--silent`). Anything else (`-q`/`--jq`,
   `{owner}/{repo}` placeholders, `@file`, another host) raises `Unsupported` before anything is
   sent, and `_run_gh` runs gh.
+- So **don't pass `-q`/`--jq` to `gh api`**: that call would run gh again, slowly. Shape the
+  reply in Python instead, with gh_data's `_dig` (jq's `.a.b`, None when missing), `_each`
+  (`.[]` / `.key[]`, empty when missing) and `_commit_fields` / `_asset_fields`. Test fakes give
+  GitHub's real reply shape; a route ending in `$` matches the whole command (`"api user$"`).
 - Errors read as gh's: `gh: <message> (HTTP <status>)`, gh's "needs the "x" scope" line, the SSO
   line. Callers rely on that text (`_is_not_found`, `_is_timeout`, `_scope_error`, …).
 - Token: `gh auth token`, in memory only; read again after `switch_account` or a 401. No token →

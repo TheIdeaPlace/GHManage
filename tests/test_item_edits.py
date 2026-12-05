@@ -910,13 +910,17 @@ def test_assignees_github_took_are_fine(fake_gh):
     gh_data.change_item_assignees(ISSUE, "o/r", ["alice"], ["bob"])
 
 
-@pytest.mark.parametrize("perms, ok", [
-    ({"admin": False, "maintain": False, "push": False, "triage": True, "pull": True}, True),
-    ({"admin": False, "maintain": False, "push": False, "triage": False, "pull": True}, False),
-    (None, True),
+@pytest.mark.parametrize("reply, ok", [
+    ({"full_name": "o/r", "permissions": {"admin": False, "maintain": False, "push": False,
+                                          "triage": True, "pull": True}}, True),
+    ({"full_name": "o/r", "permissions": {"admin": False, "maintain": False, "push": False,
+                                          "triage": False, "pull": True}}, False),
+    ({"full_name": "o/r"}, True),          # GitHub doesn't say (signed out, an old server)
+    ("", True),
+    ("not json", True),
 ])
-def test_who_can_change_items(fake_gh, perms, ok):
-    fake_gh.route("repos/o/r", perms if perms is not None else "")
+def test_who_can_change_items(fake_gh, reply, ok):
+    fake_gh.route("repos/o/r", reply)
     assert gh_data.can_change_items("o/r") is ok
 
 

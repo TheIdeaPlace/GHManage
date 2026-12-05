@@ -20,6 +20,17 @@ def test_api_without_repo_leaves_placeholders_for_gh(fake_gh):
     assert fake_gh.calls[-1] == ["api", "repos/{owner}/{repo}/tags"]
 
 
+def _rest_commit(sha, message="m", author="A", date="d", url="", **more):
+    """A commit as GitHub's REST API gives it."""
+    return {"sha": sha, "html_url": url, "commit": {
+        "message": message, "author": {"name": author, "date": date}}, **more}
+
+
+# The repository itself, as `gh api repos/o/r` gives it: only the default branch is read.
+_REPO_ROUTE = "api repos/o/r$"
+_REPO = {"full_name": "o/r", "default_branch": "main", "permissions": {"push": True}}
+
+
 def test_api_json_empty_output_is_empty_list(fake_gh):
     fake_gh.route("api", "  ")
     assert gh_data._api_json(["x"], "o/r") == []
@@ -34,7 +45,7 @@ def test_fetch_branches_joins_commit_info_in_order(fake_gh):
         {"name": "dev", "commit": {"sha": "b" * 40}},
         {"name": "orphan", "commit": {"sha": ""}},
     ])
-    fake_gh.route("commits/" + "a" * 40, {"message": "main tip", "author": "A", "date": "2026-01-01"})
+    fake_gh.route("commits/" + "a" * 40, _rest_commit("a" * 40, "main tip", "A", "2026-01-01"))
     fake_gh.route("commits/" + "b" * 40, GhError("gone"))
     main, dev, orphan = gh_data.fetch_branches("o/r")
     assert (main.name, main.commit_sha, main.commit_message, main.protected) == (
@@ -113,37 +124,52 @@ def test_fetch_commits_endpoint(fake_gh, branch, endpoint):
 
 
 def test_fetch_commits_keeps_first_line_only(fake_gh):
-    fake_gh.route(".default_branch", "main\n")
-    fake_gh.route("commits", [{"sha": "c" * 40, "message": "Subject\n\nBody", "author": "A",
-                               "date": "d", "url": "https://x"}])
+    fake_gh.route(_REPO_ROUTE, _REPO)
+    fake_gh.route("commits", [_rest_commit("c" * 40, "Subject\n\nBody", "A", "d", "https://x")])
     [c] = gh_data.fetch_commits("o/r")
     assert c.message == "Subject" and c.short_sha == "c" * 8 and c.url == "https://x"
+    assert (c.author, c.date) == ("A", "d")
 
 
 def test_fetch_commits_names_the_branch(fake_gh):
-    fake_gh.route(".default_branch", "main\n")
-    fake_gh.route("commits", [{"sha": "c" * 40, "message": "m"}])
+    fake_gh.route(_REPO_ROUTE, _REPO)
+    fake_gh.route("commits", [_rest_commit("c" * 40)])
     [c] = gh_data.fetch_commits("o/r")
     assert c.branches == ["main"]
     [c] = gh_data.fetch_commits("o/r", branch="dev")
     assert c.branches == ["dev"]
     # The default branch is only looked up when no branch was asked for
-    assert len(fake_gh.called_with(".default_branch")) == 1
+    assert len(fake_gh.called_with(_REPO_ROUTE)) == 1
 
 
 def test_fetch_commits_default_branch_lookup_failing_leaves_it_blank(fake_gh):
-    fake_gh.route(".default_branch", GhError("nope"))
-    fake_gh.route("commits", [{"sha": "c" * 40, "message": "m"}])
+    fake_gh.route(_REPO_ROUTE, GhError("nope"))
+    fake_gh.route("commits", [_rest_commit("c" * 40)])
     [c] = gh_data.fetch_commits("o/r")
     assert c.branches == []
 
 
+def test_fetch_commits_tolerates_a_commit_without_its_details(fake_gh):
+    # jq read a missing .commit.author.name as null; so does the shaping.
+    fake_gh.route(_REPO_ROUTE, _REPO)
+    fake_gh.route("commits", [{"sha": "c" * 40, "commit": None}, "not a commit"])
+    [c] = gh_data.fetch_commits("o/r")
+    assert c.short_sha == "c" * 8 and c.message == ""
+
+
 def test_fetch_commit_detail(fake_gh):
-    fake_gh.route("commits/abc", {"sha": "abcdef0123", "message": "M\n\nfull", "additions": 3,
-                                  "deletions": 1, "files": [{"filename": "a"}, {"filename": "b"}]})
+    fake_gh.route("commits/abc", _rest_commit(
+        "abcdef0123", "M\n\nfull", "A", "d", "https://c",
+        stats={"additions": 3, "deletions": 1, "total": 4},
+        files=[{"filename": "a", "status": "added", "additions": 3, "deletions": 0,
+                "patch": "@@ -0,0 +1 @@"},
+               {"filename": "b", "status": "modified", "additions": 0, "deletions": 1}]))
     c = gh_data.fetch_commit_detail("o/r", "abc")
     assert c.message == "M\n\nfull"          # detail keeps the whole message
     assert c.short_sha == "abcdef01" and c.files_changed == 2
+    assert (c.additions, c.deletions, c.author, c.url) == (3, 1, "A", "https://c")
+    # Only the four fields the filter kept: no patch text riding along
+    assert c.files[0] == {"filename": "a", "status": "added", "additions": 3, "deletions": 0}
 
 
 def test_fetch_commit_detail_bad_payload(fake_gh):
@@ -299,7 +325,8 @@ def test_all_branches_quotes_names_into_the_query(monkeypatch):
 
 
 def test_fetch_tags(fake_gh):
-    fake_gh.route("tags", [{"name": "v1.0", "sha": "d" * 40}])
+    fake_gh.route("tags", [{"name": "v1.0", "commit": {"sha": "d" * 40, "url": "https://api"},
+                            "zipball_url": "https://zip", "node_id": "x"}])
     [t] = gh_data.fetch_tags("o/r")
     assert (t.name, t.commit_sha) == ("v1.0", "d" * 8)
     assert t.url == "https://github.com/o/r/releases/tag/v1.0"
@@ -322,18 +349,22 @@ def test_size_human(size, text):
 
 
 def _asset(name, downloads, size=100):
-    return {"id": hash(name) % 1000, "name": name, "size": size, "downloads": downloads,
-            "updated": "2026-01-01T00:00:00Z", "url": f"https://dl/{name}"}
+    """A release asset as GitHub's REST API gives it."""
+    return {"id": hash(name) % 1000, "name": name, "size": size, "download_count": downloads,
+            "updated_at": "2026-01-01T00:00:00Z", "browser_download_url": f"https://dl/{name}",
+            "content_type": "application/octet-stream", "state": "uploaded"}
 
 
 def test_fetch_releases_with_assets(fake_gh):
     fake_gh.route("releases", [{
-        "tag": "v1", "name": "One", "draft": False, "prerelease": True, "created": "2026-01-01",
-        "url": "https://rel", "body": None, "id": 42,
+        "tag_name": "v1", "name": "One", "draft": False, "prerelease": True,
+        "created_at": "2026-01-01", "html_url": "https://rel", "body": None, "id": 42,
         "assets": [_asset("a.exe", 10), _asset("b.zip", 5)],
     }])
     [rel] = gh_data.fetch_releases("o/r")
     assert rel.body == "" and rel.id == 42 and rel.prerelease
+    assert (rel.tag, rel.created_at, rel.url) == ("v1", "2026-01-01", "https://rel")
+    assert rel.assets[0].url == "https://dl/a.exe"
     assert rel.downloads == 15
     assert [a.release_tag for a in rel.assets] == ["v1", "v1"]
     assert gh_data.total_downloads([rel, rel]) == 30
@@ -364,19 +395,22 @@ def test_release_row():
 
 
 def test_fetch_workflow_runs_null_conclusion_is_running(fake_gh):
-    fake_gh.route("actions/runs", [{"name": "CI", "status": "in_progress", "conclusion": None,
-                                    "branch": "main", "event": "push", "created": "2026-01-01",
-                                    "number": 12, "id": 999}])
+    fake_gh.route("actions/runs", {"total_count": 1, "workflow_runs": [{
+        "name": "CI", "status": "in_progress", "conclusion": None, "head_branch": "main",
+        "event": "push", "created_at": "2026-01-01", "html_url": "https://run",
+        "run_number": 12, "id": 999}]})
     [run] = gh_data.fetch_workflow_runs("o/r")
     assert run.conclusion == "" and run.run_id == 999
+    assert (run.branch, run.created_at, run.url) == ("main", "2026-01-01", "https://run")
     assert run.to_row(["result", "#"]) == {"result": "(running)", "#": "12"}
 
 
 def test_fetch_run_artifacts(fake_gh):
-    fake_gh.route("runs/5/artifacts", [{"id": 1, "name": "dist", "size": 2048, "expired": True,
-                                        "created": "2026-01-01"}])
+    fake_gh.route("runs/5/artifacts", {"total_count": 1, "artifacts": [{
+        "id": 1, "name": "dist", "size_in_bytes": 2048, "expired": True,
+        "created_at": "2026-01-01"}]})
     [art] = gh_data.fetch_run_artifacts("o/r", 5)
-    assert art.run_id == 5 and art.size_human() == "2.0 KB"
+    assert art.run_id == 5 and art.size_human() == "2.0 KB" and art.created_at == "2026-01-01"
     assert art.to_row(["expired"]) == {"expired": "Yes"}
 
 
@@ -391,8 +425,9 @@ def test_download_artifact_and_delete_run_commands(fake_gh):
 
 
 def test_fetch_workflows(fake_gh):
-    fake_gh.route("actions/workflows", [{"id": 3, "name": "Build", "path": ".github/workflows/b.yml",
-                                         "state": "active", "url": "https://wf"}])
+    fake_gh.route("actions/workflows", {"total_count": 1, "workflows": [{
+        "id": 3, "name": "Build", "path": ".github/workflows/b.yml", "state": "active",
+        "html_url": "https://wf", "url": "https://api/wf"}]})
     [wf] = gh_data.fetch_workflows("o/r")
     assert (wf.id, wf.path, wf.url) == (3, ".github/workflows/b.yml", "https://wf")
 
@@ -449,7 +484,7 @@ on:
 
 def test_fetch_dispatch_spec_fills_environment_choices(fake_gh):
     fake_gh.route("contents/", "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        type: environment\n")
-    fake_gh.route("environments", ["staging", "prod"])
+    fake_gh.route("environments", {"total_count": 2, "environments": [{"name": "staging"}, {"name": "prod"}]})
     spec = gh_data.fetch_dispatch_spec("o/r", ".github/workflows/d.yml", ref="feature")
     assert spec.inputs[0].options == ["staging", "prod"]
     [contents_call] = fake_gh.called_with("contents/")
@@ -489,9 +524,15 @@ def test_dispatch_workflow_sends_inputs(fake_gh):
 
 def test_fetch_compare(fake_gh):
     fake_gh.route("pulls?", [])
-    fake_gh.route("compare/main...dev", {"ahead": 2, "behind": 0, "commits": [{"sha": "s"}], "files": []})
+    fake_gh.route("compare/main...dev", {
+        "ahead_by": 2, "behind_by": 0, "html_url": "https://cmp",
+        "commits": [_rest_commit("s", "Add it")],
+        "files": [{"filename": "a.py", "status": "renamed", "additions": 1, "deletions": 0,
+                   "patch": "@@", "previous_filename": "b.py", "blob_url": "https://blob",
+                   "sha": "x"}]})
     result = gh_data.fetch_compare("o/r", "main", "dev")
     assert (result.ahead_by, result.behind_by, result.commits[0].sha) == (2, 0, "s")
+    assert result.url == "https://cmp" and result.files[0].filename == "a.py"
     # The slash before "compare" is required — the API 404s without it
     assert fake_gh.calls[0][1] == "repos/o/r/compare/main...dev"
 
@@ -551,18 +592,73 @@ def test_fetch_commits_refuses_all_branches():
 
 
 def test_default_branch_is_looked_up_once_per_repo(fake_gh):
-    fake_gh.route(".default_branch", "main\n")
-    fake_gh.route("commits", [{"sha": "c" * 40, "message": "m"}])
+    fake_gh.route(_REPO_ROUTE, _REPO)
+    fake_gh.route("commits", [_rest_commit("c" * 40)])
     gh_data.fetch_commits("o/r")
     gh_data.fetch_commits("o/r")
-    assert len(fake_gh.called_with(".default_branch")) == 1
+    assert len(fake_gh.called_with(_REPO_ROUTE)) == 1
 
 
 def test_a_failed_default_branch_lookup_is_tried_again(fake_gh):
-    fake_gh.route(".default_branch", GhError("nope"))
+    fake_gh.route(_REPO_ROUTE, GhError("nope"))
     assert gh_data.fetch_default_branch("o/r") == ""
     assert gh_data.fetch_default_branch("o/r") == ""
-    assert len(fake_gh.called_with(".default_branch")) == 2
+    assert len(fake_gh.called_with(_REPO_ROUTE)) == 2
+
+
+@pytest.mark.parametrize("reply", [{"default_branch": None}, {}, []])
+def test_no_default_branch_in_the_reply_is_none(fake_gh, reply):
+    # A missing default_branch is none, as it was with jq.
+    fake_gh.route(_REPO_ROUTE, reply)
+    assert gh_data.fetch_default_branch("o/r") == ""
+
+
+# ── Every call that used a jq filter now goes direct (#146) ─────────────
+
+_CONVERTED = {
+    "commits": lambda: gh_data.fetch_commits("o/r"),
+    "commit detail": lambda: gh_data.fetch_commit_detail("o/r", "abc"),
+    "branch tip": lambda: gh_data._fetch_commit_info("o/r", "abc"),
+    "default branch": lambda: gh_data.fetch_default_branch("o/r"),
+    "tags": lambda: gh_data.fetch_tags("o/r"),
+    "releases": lambda: gh_data.fetch_releases("o/r"),
+    "release assets": lambda: gh_data.fetch_release_assets("o/r", 5, "v1"),
+    "runs": lambda: gh_data.fetch_workflow_runs("o/r"),
+    "artifacts": lambda: gh_data.fetch_run_artifacts("o/r", 5),
+    "workflows": lambda: gh_data.fetch_workflows("o/r"),
+    "environments": lambda: gh_data.fetch_environments("o/r"),
+    "compare": lambda: gh_data.fetch_compare("o/r", "main", "dev"),
+    "is_branch": lambda: gh_data.is_branch("o/r", "dev"),
+    "commit files": lambda: gh_data.fetch_commit_files("o/r", "abc"),
+    "readme": lambda: gh_data.fetch_readme_path("o/r"),
+    "pages builds": lambda: gh_data.fetch_pages_builds("o/r"),
+    "deployment state": lambda: gh_data._deployment_state("o/r", 1),
+    "pages files": lambda: gh_data.fetch_pages_files(
+        "o/r", gh_data.PagesSite(url="https://o.github.io/r", source_branch="main")),
+    "can change items": lambda: gh_data.can_change_items("o/r"),
+    "current login": lambda: gh_data.current_login(),
+}
+
+
+@pytest.mark.parametrize("name", list(_CONVERTED))
+def test_converted_calls_are_ones_gh_http_sends_itself(fake_gh, name):
+    # A call gh_http can't parse (a jq filter, a placeholder left in, an
+    # unknown option) would quietly run gh again: slow, but no test fails.
+    import gh_http
+
+    def reply(args):
+        if "compare/main...dev" in " ".join(args):
+            return {"ahead_by": 1, "behind_by": 1, "commits": [], "files": []}  # asks both ways
+        if args[1:2] == ["user"]:
+            return {"login": "octo"}
+        return {}
+    fake_gh.route("api", reply)
+    fake_gh.route("pulls?", [])
+    _CONVERTED[name]()
+    api_calls = [c for c in fake_gh.calls if c[0] == "api"]
+    assert api_calls
+    for call in api_calls:
+        gh_http.parse(call, stdin="{}")   # raises Unsupported if gh would be needed
 
 
 def _asked_branches(fake):

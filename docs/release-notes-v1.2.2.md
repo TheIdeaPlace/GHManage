@@ -12,9 +12,11 @@ most of a second each time. GHManage now sends those requests to GitHub itself
 
 - **Most views load in less time.** That's every view except Issues & PRs
   itself. Measured on Windows:
-  - Commits, Releases, Workflow Runs, Branches, Insights, Security Alerts and
-    Notifications take between a third and a half less time.
-  - My Work, which runs several searches, is about a second quicker.
+  - Commits, Releases, Branches, Insights, Security Alerts and Notifications
+    take between a third and a half less time. Workflow Runs takes about a
+    quarter less.
+  - Activity and My Work, which make several requests each, are about a second
+    quicker.
 - **Issues & PRs** no longer asks GitHub whether the repository is a fork every
   time it loads. That cost almost half a second each time. GHManage now
   remembers the answer until it closes.

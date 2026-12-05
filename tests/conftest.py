@@ -87,6 +87,7 @@ def _isolated(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(gh_data, "_graphql", lambda query, variables=None: {"data": {}})
     monkeypatch.setattr(gh_data, "_gh_exe", None)
     monkeypatch.setattr(gh_data, "_default_branches", {})  # looked up afresh per test
+    monkeypatch.setattr(gh_data, "_repo_parents", {})  # fork answers too
     monkeypatch.setattr(settings, "_session", {})  # each test starts with no choices made
     monkeypatch.delenv("GHMANAGE_GH_PATH", raising=False)
     # Not whichever screen reader the developer happens to be running.

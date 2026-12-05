@@ -198,6 +198,52 @@ def test_parent_repo_falls_back_to_none(fake_gh, reply):
     assert gh_data.resolve_issue_repo("o/r") == "o/r"
 
 
+@pytest.mark.parametrize("reply, expected", [
+    ({"isFork": False}, None),
+    ({"isFork": True, "parent": {"owner": {"login": "up"}, "name": "stream"}}, "up/stream"),
+])
+def test_parent_repo_asks_github_once_a_session(fake_gh, reply, expected):
+    fake_gh.route("repo view", reply)
+    assert gh_data.parent_repo("o/r") == expected
+    assert gh_data.parent_repo("o/r") == expected
+    assert gh_data.parent_repo("O/R") == expected  # GitHub names ignore case
+    assert gh_data.resolve_issue_repo("o/r") == (expected or "o/r")
+    assert len(fake_gh.called_with("isFork,parent")) == 1
+
+
+@pytest.mark.parametrize("reply", [
+    GhError("boom"),
+    "not json",
+    "[]",
+    {"isFork": True, "parent": None},
+])
+def test_parent_repo_asks_again_after_no_real_answer(fake_gh, reply):
+    # A failure, or a fork whose parent GitHub didn't name, isn't remembered:
+    # the next load asks again rather than treating the fork as its own repo.
+    fake_gh.route("repo view", reply)
+    assert gh_data.parent_repo("o/r") is None
+    assert gh_data.parent_repo("o/r") is None
+    assert len(fake_gh.called_with("isFork,parent")) == 2
+
+
+def test_issue_and_pr_loads_ask_about_forks_once(fake_gh):
+    fake_gh.route("issue list", [])
+    fake_gh.route("pr list", [])
+    gh_data.fetch_issues("o/r")
+    gh_data.fetch_prs("o/r")
+    gh_data.fetch_issues("o/r")
+    assert len(fake_gh.called_with("isFork,parent")) == 1
+
+
+def test_switching_accounts_forgets_fork_answers(fake_gh):
+    fake_gh.route("repo view", {"isFork": False})
+    fake_gh.route("auth switch", "")
+    gh_data.parent_repo("o/r")
+    gh_data.switch_account("someone")
+    gh_data.parent_repo("o/r")
+    assert len(fake_gh.called_with("isFork,parent")) == 2
+
+
 def test_parent_repo_of_nothing_makes_no_call(fake_gh):
     assert gh_data.parent_repo(None) is None
     assert gh_data.parent_repo("") is None

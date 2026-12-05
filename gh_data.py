@@ -1381,6 +1381,18 @@ def fetch_shared_repos(limit: int = 100, orgs=()) -> list[RepoEntry]:
     ]
 
 
+# repo (lower-cased) -> its parent, or None for "not a fork", once a session.
+# Every issue and pull request load asks, and the answer almost never changes;
+# asking cost a whole gh call (~400 ms) each time. Only answers GitHub actually
+# gave are kept: a failed lookup is asked again next time.
+_repo_parents: dict[str, Optional[str]] = {}
+
+
+def forget_repo_parents() -> None:
+    """Drop the remembered fork answers (another account may see differently)."""
+    _repo_parents.clear()
+
+
 def parent_repo(repo: Optional[str]) -> Optional[str]:
     """Return the ``OWNER/NAME`` of ``repo``'s upstream parent, or None.
 
@@ -1390,6 +1402,9 @@ def parent_repo(repo: Optional[str]) -> Optional[str]:
     """
     if not repo:
         return None
+    key = repo.lower()
+    if key in _repo_parents:
+        return _repo_parents[key]
     try:
         out = _run_gh(["repo", "view", repo, "--json", "isFork,parent"])
     except GhError:
@@ -1398,7 +1413,10 @@ def parent_repo(repo: Optional[str]) -> Optional[str]:
         data = json.loads(out)
     except json.JSONDecodeError:
         return None
+    if not isinstance(data, dict):
+        return None
     if not data.get("isFork"):
+        _repo_parents[key] = None
         return None
     parent = data.get("parent")
     if isinstance(parent, dict):
@@ -1406,7 +1424,8 @@ def parent_repo(repo: Optional[str]) -> Optional[str]:
         owner_login = owner.get("login") if isinstance(owner, dict) else None
         name = parent.get("name")
         if owner_login and name:
-            return f"{owner_login}/{name}"
+            _repo_parents[key] = f"{owner_login}/{name}"
+            return _repo_parents[key]
     return None
 
 
@@ -4139,6 +4158,7 @@ def switch_account(login: str, host: str = "github.com") -> None:
     global _login
     _run_gh(["auth", "switch", "--hostname", host, "--user", login])
     _login = None  # current_login() must ask again
+    forget_repo_parents()
 
 
 # ── Watching a repository ──────────────────────────────────────────────

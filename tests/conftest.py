@@ -72,6 +72,10 @@ def _no_network(*args, **kwargs):
     raise AssertionError("test reached GitHub over HTTPS — replace gh_http._transport")
 
 
+def _no_token_read(find_gh):
+    raise AssertionError("test asked the real gh for its token — replace gh_http._read_token")
+
+
 def _no_real_gh(args, stdin=None):
     raise AssertionError(
         f"test reached the real gh CLI: gh {' '.join(args)} — use the fake_gh fixture"
@@ -104,6 +108,7 @@ def _isolated(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(gh_http, "_tls_refused", False)
     monkeypatch.setattr(gh_http, "_no_token_until", 0.0)
     monkeypatch.setattr(gh_http, "_transport", _no_network)
+    monkeypatch.setattr(gh_http, "_read_token", _no_token_read)
     # Not whichever screen reader the developer happens to be running.
     import speech
     monkeypatch.setattr(speech, "jaws_running", lambda: False)

@@ -23,6 +23,11 @@ def _find_gh() -> str:
     return "gh"
 
 
+# Taken at import, before conftest's autouse fixture replaces it with one
+# that fails: the tests of reading the token fake subprocess.run instead.
+_REAL_READ_TOKEN = gh_http._read_token
+
+
 class FakeGitHub:
     """Answers requests in order from ``replies``; keeps what was sent."""
 
@@ -199,11 +204,11 @@ def test_text_replies_come_back_as_text(direct):
     (Response(502, "Bad Gateway", [("Content-Type", "text/html")], b"<html>"), "gh: HTTP 502"),
     (_json(500, ["odd"]), "gh: HTTP 500"),
 ])
-def test_error_text_matches_gh(direct, reply, text):
-    if reply.status == 401:
-        direct(reply, reply)       # asked again with a fresh token, still refused
-    else:
-        direct(reply)
+def test_error_text_matches_gh(direct, reply, text, monkeypatch):
+    # On a 401 gh is asked for its token again; it has nothing newer, so
+    # the request isn't repeated and the 401 stands.
+    monkeypatch.setattr(gh_http, "_read_token", lambda find: "tok-1")
+    direct(reply)
     with pytest.raises(gh_data.GhError) as exc:
         gh_data._run_gh(["api", "x"])
     assert str(exc.value) == text
@@ -285,7 +290,7 @@ def test_read_token_asks_gh(monkeypatch):
         seen.append(cmd)
         return SimpleNamespace(returncode=0, stdout="gho_abc\n", stderr="")
     monkeypatch.setattr(gh_http.subprocess, "run", fake_run)
-    assert gh_http._read_token(lambda: "C:/gh.exe") == "gho_abc"
+    assert _REAL_READ_TOKEN(lambda: "C:/gh.exe") == "gho_abc"
     assert seen == [["C:/gh.exe", "auth", "token", "--hostname", "github.com"]]
 
 
@@ -297,7 +302,7 @@ def test_read_token_asks_gh(monkeypatch):
 def test_no_token_means_gh_does_it(monkeypatch, result):
     monkeypatch.setattr(gh_http.subprocess, "run", lambda cmd, **kw: result)
     with pytest.raises(Unsupported):
-        gh_http._read_token(_find_gh)
+        _REAL_READ_TOKEN(_find_gh)
 
 
 def test_without_a_token_the_call_goes_through_gh(direct, monkeypatch):
@@ -449,9 +454,10 @@ def test_graphql_timeout_reads_as_one(direct):
     assert gh_data._is_timeout(exc.value)
 
 
-def test_graphql_json_error_body_is_returned_like_gh_did(direct):
+def test_graphql_json_error_body_is_returned_like_gh_did(direct, monkeypatch):
     # gh printed any JSON reply, and _graphql returned it.
-    direct(_json(401, {"message": "Bad credentials"}), _json(401, {"message": "Bad credentials"}))
+    monkeypatch.setattr(gh_http, "_read_token", lambda find: "tok-1")   # nothing newer
+    direct(_json(401, {"message": "Bad credentials"}))
     assert gh_data._graphql("{ viewer { login } }") == {"message": "Bad credentials"}
 
 
@@ -601,10 +607,11 @@ def test_close_connections(conns):
 def test_the_tls_context_is_built_once_from_the_right_store(monkeypatch, platform, uses_certifi):
     monkeypatch.setattr(gh_http, "_context", None)
     monkeypatch.setattr(gh_http.sys, "platform", platform)
+    # Only which store is asked for is checked: the real ssl module, under
+    # a pretend platform, would try that platform's own certificate calls.
     built = []
-    real = gh_http.ssl.create_default_context
     monkeypatch.setattr(gh_http.ssl, "create_default_context",
-                        lambda **kw: built.append(kw) or real())
+                        lambda **kw: built.append(kw) or object())
     a = gh_http._ssl_context()
     b = gh_http._ssl_context()
     assert a is b and len(built) == 1

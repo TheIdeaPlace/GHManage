@@ -238,6 +238,7 @@ from gh_data import (
     OrgEntry,
     RepoListing,
     open_in_browser,
+    known_parent,
     parent_repo,
     reopen_item,
     sort_items,
@@ -13473,17 +13474,17 @@ class GhViewerFrame(wx.Frame):
         Not when its repository is a fork: the Issues view of a fork shows
         its upstream's issues (forks usually have none of their own), where
         #N is something else entirely. That is said aloud, with the way to
-        it on GitHub. Whether a repo is a fork costs a gh call, so the answer
-        is kept.
+        it on GitHub. Whether a repo is a fork costs a gh call the first time;
+        gh_data remembers the answer for the session.
         """
         repo = repo or getattr(item, "repo", "")
         number = number or getattr(item, "number", 0)
         if not repo or not number:
             self._tell("No repository for this item.")
             return
-        cache = self.__dict__.setdefault("_fork_parent", {})
-        if repo in cache:
-            self._open_item_checked(item, cache[repo], repo, number)
+        known, parent = known_parent(repo)
+        if known:
+            self._open_item_checked(item, parent, repo, number)
             return
         # Where Enter was pressed: the answer opens it only if you are still
         # there, and a second Enter meanwhile asks nothing more.
@@ -13501,10 +13502,6 @@ class GhViewerFrame(wx.Frame):
     def _on_fork_checked(self, item, parent, repo: str = "", number: int = 0,
                          where: tuple | None = None) -> None:
         repo = repo or item.repo
-        # parent_repo says None for "not a fork" and for "couldn't ask"; only
-        # a fork is certain enough to keep for the rest of the session.
-        if parent:
-            self.__dict__.setdefault("_fork_parent", {})[repo] = parent
         if where is not None:
             if getattr(self, "_fork_asking", None) == where:
                 self._fork_asking = None
@@ -14185,7 +14182,6 @@ class GhViewerFrame(wx.Frame):
         self._account_gen += 1
         self._search = None
         self._search_total = 0
-        self.__dict__.pop("_fork_parent", None)  # the new account may see other repos
         self.repo = None
         self._return_to = None
         self._pending_target = None

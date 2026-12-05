@@ -198,6 +198,91 @@ def test_parent_repo_falls_back_to_none(fake_gh, reply):
     assert gh_data.resolve_issue_repo("o/r") == "o/r"
 
 
+@pytest.mark.parametrize("reply, expected", [
+    ({"isFork": False}, None),
+    ({"isFork": True, "parent": {"owner": {"login": "up"}, "name": "stream"}}, "up/stream"),
+])
+def test_parent_repo_asks_github_once_a_session(fake_gh, reply, expected):
+    fake_gh.route("repo view", reply)
+    assert gh_data.parent_repo("o/r") == expected
+    assert gh_data.parent_repo("o/r") == expected
+    assert gh_data.parent_repo("O/R") == expected  # GitHub names ignore case
+    assert gh_data.resolve_issue_repo("o/r") == (expected or "o/r")
+    assert len(fake_gh.called_with("isFork,parent")) == 1
+
+
+@pytest.mark.parametrize("reply", [
+    GhError("boom"),
+    "not json",
+    "[]",
+    {"isFork": True, "parent": None},
+])
+def test_parent_repo_asks_again_after_no_real_answer(fake_gh, reply):
+    # A failure, or a fork whose parent GitHub didn't name, isn't remembered:
+    # the next load asks again rather than treating the fork as its own repo.
+    fake_gh.route("repo view", reply)
+    assert gh_data.parent_repo("o/r") is None
+    assert gh_data.parent_repo("o/r") is None
+    assert len(fake_gh.called_with("isFork,parent")) == 2
+
+
+def test_issue_and_pr_loads_ask_about_forks_once(fake_gh):
+    fake_gh.route("issue list", [])
+    fake_gh.route("pr list", [])
+    gh_data.fetch_issues("o/r")
+    gh_data.fetch_prs("o/r")
+    gh_data.fetch_issues("o/r")
+    assert len(fake_gh.called_with("isFork,parent")) == 1
+
+
+def test_switching_accounts_forgets_fork_answers(fake_gh):
+    fake_gh.route("repo view", {"isFork": False})
+    fake_gh.route("auth switch", "")
+    gh_data.parent_repo("o/r")
+    gh_data.switch_account("someone")
+    gh_data.parent_repo("o/r")
+    assert len(fake_gh.called_with("isFork,parent")) == 2
+
+
+def test_known_parent_never_asks(fake_gh):
+    assert gh_data.known_parent("o/r") == (False, None)
+    assert gh_data.known_parent(None) == (False, None)
+    assert fake_gh.calls == []
+    fake_gh.route("repo view", {"isFork": True, "parent": {"owner": {"login": "up"}, "name": "r"}})
+    gh_data.parent_repo("o/r")
+    assert gh_data.known_parent("O/R") == (True, "up/r")
+    gh_data._repo_parents["x/y"] = None
+    assert gh_data.known_parent("x/y") == (True, None)
+
+
+def test_deleting_a_repo_forgets_it_as_fork_and_as_parent(fake_gh):
+    # GitHub hands a deleted repo's forks a new upstream (or none), so any
+    # answer naming it is stale.
+    gh_data._repo_parents.update({"me/fork": "Up/R", "up/r": None, "other/x": "else/y"})
+    fake_gh.route("repo delete", "")
+    gh_data.delete_repo("up/r")
+    assert gh_data._repo_parents == {"other/x": "else/y"}
+
+
+def test_a_failed_delete_forgets_nothing(fake_gh):
+    gh_data._repo_parents["me/fork"] = "up/r"
+    fake_gh.route("repo delete", GhError("HTTP 403"))
+    with pytest.raises(GhError):
+        gh_data.delete_repo("up/r")
+    assert gh_data._repo_parents == {"me/fork": "up/r"}
+
+
+def test_an_answer_asked_for_before_a_switch_is_not_kept(fake_gh):
+    # The lookup was asked under the old account; the switch lands while gh
+    # is still answering. That answer must not outlive the switch.
+    def answer(args):
+        gh_data.forget_repo_parents()
+        return json.dumps({"isFork": True, "parent": {"owner": {"login": "up"}, "name": "r"}})
+    fake_gh.route("repo view", answer)
+    assert gh_data.parent_repo("me/fork") == "up/r"   # the caller still gets it
+    assert gh_data.known_parent("me/fork") == (False, None)
+
+
 def test_parent_repo_of_nothing_makes_no_call(fake_gh):
     assert gh_data.parent_repo(None) is None
     assert gh_data.parent_repo("") is None

@@ -495,8 +495,12 @@ def _looks_closed(conn: http.client.HTTPSConnection) -> bool:
         return False
     try:
         readable, _, _ = select.select([sock], [], [], 0)
-    except (OSError, ValueError):
-        return True
+    except OSError:
+        return True      # the socket is gone
+    except ValueError:
+        # A descriptor past select's limit (1024 on macOS and Linux) can't
+        # be asked; use it, and the staged retry covers it if it's dead.
+        return False
     return bool(readable)
 
 
@@ -558,9 +562,11 @@ class Response:
 
 _DROPPED = (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError,
             ConnectionAbortedError, http.client.CannotSendRequest,
-            http.client.ResponseNotReady)
-# Methods GitHub treats the same however many times they arrive.
-_REPEATABLE = {"GET", "HEAD", "PUT", "DELETE", "OPTIONS"}
+            http.client.ResponseNotReady, ssl.SSLEOFError, ssl.SSLZeroReturnError)
+# Methods that change nothing. Not PUT or DELETE: HTTP calls them
+# idempotent, but a second update-branch or delete that GitHub already
+# carried out comes back as an error (422, 404) for something that worked.
+_REPEATABLE = {"GET", "HEAD", "OPTIONS"}
 
 
 def _may_send_again(method: str, stage: str) -> bool:
@@ -780,8 +786,9 @@ def _is_json(resp: Response) -> bool:
 def _header_block(resp: Response) -> str:
     """The status line and headers, as gh -i prints them: names in Go's
     canonical form, sorted, one line each with repeated values joined.
-    Content-Encoding and Content-Length are left out: they describe the
-    gzip on the wire, not the unpacked body below them."""
+    Content-Encoding and Content-Length are always left out: when the reply
+    came gzipped they describe the bytes on the wire, not the unpacked body
+    below them, and no caller reads them."""
     joined: dict[str, list[str]] = {}
     for name, value in resp.headers:
         canonical = "-".join(w[:1].upper() + w[1:].lower() for w in name.split("-"))

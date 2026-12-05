@@ -456,6 +456,14 @@ def test_fetch_dispatch_spec_fills_environment_choices(fake_gh):
     assert contents_call[1].endswith("?ref=feature")
 
 
+def test_fetch_dispatch_spec_quotes_the_branch(fake_gh):
+    # & + # and spaces are legal in branch names and mean something in a query.
+    fake_gh.route("contents/", "on:\n  workflow_dispatch:\n")
+    gh_data.fetch_dispatch_spec("o/r", ".github/workflows/d.yml", ref="fix/a&b+c #2")
+    [contents_call] = fake_gh.called_with("contents/")
+    assert contents_call[1].endswith("?ref=fix%2Fa%26b%2Bc%20%232")
+
+
 def test_fetch_dispatch_spec_skips_environment_lookup_when_not_needed(fake_gh):
     fake_gh.route("contents/", "on: workflow_dispatch\n")
     assert gh_data.workflow_supports_dispatch("o/r", "x.yml") is True

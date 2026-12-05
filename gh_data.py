@@ -2452,7 +2452,8 @@ def fetch_dispatch_spec(
     """
     endpoint = f"repos/{{owner}}/{{repo}}/contents/{path}"
     if ref:
-        endpoint += f"?ref={ref}"
+        # Quoted: a branch name may hold & + # or spaces.
+        endpoint += f"?ref={quote(ref, safe='')}"
     raw = _api(
         [endpoint, "-H", "Accept: application/vnd.github.raw"],
         repo,

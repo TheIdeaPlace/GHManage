@@ -540,8 +540,10 @@ def test_a_connection_closed_while_idle_is_opened_again(conns):
     assert conns.made[1].sent == [("GET", "/b")]
 
 
-@pytest.mark.parametrize("method", ["POST", "PATCH"])
+@pytest.mark.parametrize("method", ["POST", "PATCH", "PUT", "DELETE"])
 def test_a_write_that_went_out_is_never_sent_again(conns, method):
+    # PUT and DELETE too: a second update-branch or delete GitHub already
+    # did would come back as an error for something that worked.
     # The request reached the socket; whether GitHub acted can't be known,
     # so a comment or label isn't risked twice.
     conns.plan += [FakeConn([]), FakeConn([])]
@@ -552,11 +554,16 @@ def test_a_write_that_went_out_is_never_sent_again(conns, method):
     assert len(conns.made) == 1 and conns.made[0].sent.count((method, "/repos/o/r/issues/1/comments")) == 1
 
 
-@pytest.mark.parametrize("method", ["POST", "GET"])
-def test_a_request_that_never_went_out_is_sent_on_a_new_connection(conns, method):
+@pytest.mark.parametrize("method, dropped", [
+    ("POST", BrokenPipeError()),
+    ("GET", BrokenPipeError()),
+    ("POST", __import__("ssl").SSLEOFError("EOF occurred in violation of protocol")),
+    ("GET", __import__("ssl").SSLZeroReturnError("TLS connection has been closed")),
+])
+def test_a_request_that_never_went_out_is_sent_on_a_new_connection(conns, method, dropped):
     conns.plan += [FakeConn([]), FakeConn([])]
     gh_http._transport("GET", "/a", None, {})
-    conns.made[0].fail.append(BrokenPipeError())
+    conns.made[0].fail.append(dropped)
     assert gh_http._transport(method, "/x", b"{}", {}).status == 200
     assert conns.made[1].sent == [(method, "/x")]
 
@@ -605,6 +612,15 @@ def test_looks_closed_reads_the_socket():
         assert not gh_http._looks_closed(SimpleNamespace(sock=None))   # not connected yet
     finally:
         a.close()
+
+
+def test_a_socket_select_cant_ask_about_is_used_not_dropped(monkeypatch):
+    # Past descriptor 1024 on macOS and Linux select raises ValueError;
+    # counting every connection closed would quietly turn pooling off.
+    def too_high(*a):
+        raise ValueError("filedescriptor out of range in select()")
+    monkeypatch.setattr(gh_http.select, "select", too_high)
+    assert not gh_http._looks_closed(SimpleNamespace(sock=object()))
 
 
 def test_a_new_connection_that_fails_is_not_tried_again(conns):
@@ -813,6 +829,15 @@ def test_the_token_is_read_again_once_a_minute_old(hosts):
     assert gh_http.token(_find_gh) == "tok-1"
     hosts.now[0] += gh_http._TOKEN_MAX_AGE
     assert gh_http.token(_find_gh) == "tok-2"
+
+
+def test_no_hosts_file_doesnt_mean_reading_on_every_call(hosts):
+    # GH_TOKEN users, or gh never signed in here: no hosts.yml at all.
+    hosts.file.unlink()
+    for _ in range(5):
+        assert gh_http.token(_find_gh) == "tok-1"
+        hosts.now[0] += gh_http._HOSTS_CHECK_SECONDS + 1
+    assert len(hosts.reads) == 1
 
 
 def test_the_hosts_file_isnt_checked_on_every_call(hosts, monkeypatch):

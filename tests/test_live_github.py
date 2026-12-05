@@ -17,6 +17,7 @@ import time
 import pytest
 
 import gh_data
+import gh_http
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("GHMANAGE_LIVE_GITHUB") != "1",
@@ -28,10 +29,91 @@ BUSY_REPO = os.environ.get("GHMANAGE_LIVE_REPO", "cli/cli")
 
 
 @pytest.fixture(autouse=True)
-def real_gh(monkeypatch, real_run_gh, real_graphql):
-    """Undo conftest's fakes: these tests are about the real thing."""
+def real_gh(monkeypatch, real_run_gh, real_graphql, real_transport, real_read_token):
+    """Undo conftest's fakes: these tests are about the real thing, sent
+    the way the app sends it (gh_http directly, gh for the rest)."""
     monkeypatch.setattr(gh_data, "_run_gh", real_run_gh)
     monkeypatch.setattr(gh_data, "_graphql", real_graphql)
+    monkeypatch.setattr(gh_http, "_transport", real_transport)
+    monkeypatch.setattr(gh_http, "_read_token", real_read_token)
+    monkeypatch.delenv("GHMANAGE_TRANSPORT", raising=False)
+
+
+def _through_gh(monkeypatch, fn):
+    """``fn()`` with every call sent through gh instead."""
+    monkeypatch.setenv("GHMANAGE_TRANSPORT", "gh")
+    try:
+        return fn()
+    finally:
+        monkeypatch.delenv("GHMANAGE_TRANSPORT", raising=False)
+
+
+def _error_of(fn) -> str:
+    try:
+        fn()
+    except gh_data.GhError as exc:
+        return str(exc)
+    raise AssertionError("expected an error")
+
+
+# Direct and through gh must agree: callers read gh's output and error text.
+_SAME_CALLS = [
+    ["api", f"repos/{BUSY_REPO}", "--silent"],
+    ["api", f"repos/{BUSY_REPO}/releases?per_page=3"],
+    ["api", "-X", "GET", "search/issues", "-f", f"q=repo:{BUSY_REPO} is:issue",
+     "-f", "per_page=2"],
+]
+
+
+@pytest.mark.parametrize("args", _SAME_CALLS, ids=lambda a: a[-1][:40])
+def test_direct_reply_matches_gh(monkeypatch, args):
+    import json
+    direct = gh_data._run_gh(args)
+    via_gh = _through_gh(monkeypatch, lambda: gh_data._run_gh(args))
+    if not direct.strip():
+        assert not via_gh.strip()
+        return
+    a, b = json.loads(direct), json.loads(via_gh)
+    if isinstance(a, dict) and "total_count" in a:     # search: counts drift by the second
+        assert a.keys() == b.keys() and len(a["items"]) == len(b["items"])
+    else:
+        assert type(a) is type(b) and len(a) == len(b)
+        if isinstance(a, list):
+            assert [r.get("id") for r in a] == [r.get("id") for r in b]
+
+
+@pytest.mark.parametrize("args", [
+    ["api", "repos/kellylford/this-repository-does-not-exist-146"],
+    ["api", "-X", "GET", "search/issues", "-f", "q="],
+], ids=["404", "422"])
+def test_direct_error_text_matches_gh(monkeypatch, args):
+    direct = _error_of(lambda: gh_data._run_gh(args))
+    via_gh = _through_gh(monkeypatch, lambda: _error_of(lambda: gh_data._run_gh(args)))
+    assert direct == via_gh
+
+
+def test_direct_include_headers_read_like_gh(monkeypatch):
+    # `-i` output is split on the first blank line and read for Link.
+    args = ["api", "-i", f"repos/{BUSY_REPO}/commits?per_page=1"]
+    for raw in (gh_data._run_gh(args), _through_gh(monkeypatch, lambda: gh_data._run_gh(args))):
+        head, blank, body = raw.replace("\r\n", "\n").partition("\n\n")
+        assert blank and head.startswith("HTTP/")
+        assert any(l.lower().startswith("link:") and 'rel="next"' in l for l in head.splitlines())
+        assert body.lstrip().startswith("[")
+
+
+def test_direct_graphql_matches_gh(monkeypatch):
+    query = "query($o: String!, $n: String!) { repository(owner: $o, name: $n) { nameWithOwner } }"
+    owner, name = BUSY_REPO.split("/")
+    direct = gh_data._graphql(query, {"o": owner, "n": name})
+    via_gh = _through_gh(monkeypatch, lambda: gh_data._graphql(query, {"o": owner, "n": name}))
+    assert direct == via_gh
+    # A partial reply: data for what resolved, errors for what didn't.
+    bad = "{ a: repository(owner: \"cli\", name: \"cli\") { name } b: repository(owner: \"cli\", name: \"no-such-repo-146\") { name } }"
+    direct = gh_data._graphql(bad)
+    via_gh = _through_gh(monkeypatch, lambda: gh_data._graphql(bad))
+    assert direct["data"]["a"] == via_gh["data"]["a"] == {"name": "cli"}
+    assert direct["errors"] and via_gh["errors"]
 
 
 def _graphql_default_branch(repo: str) -> str:

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import gh_data
+import gh_http
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,9 @@ def parse_scopes(raw: str) -> Optional[set]:
 def fetch_state() -> State:
     """Ask GitHub, through gh, what its sign-in may do."""
     token_var = env_token()
+    # Asked again after `gh auth refresh -s …` in a terminal: the token kept
+    # for direct requests may be the one from before it.
+    gh_http.forget_token()
     try:
         raw = gh_data._run_gh(["api", "-i", "user"])
     except gh_data.GhError as exc:

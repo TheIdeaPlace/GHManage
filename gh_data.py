@@ -1,4 +1,4 @@
-"""Data layer for ghviewer — shells out to the `gh` CLI for all operations."""
+"""Data layer for ghviewer — the `gh` CLI, and GitHub's API through gh_http."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import quote
+
+import gh_http
 
 
 class GhError(RuntimeError):
@@ -70,7 +72,16 @@ def _run_gh(args: list[str], stdin: Optional[str] = None) -> str:
     """Run a `gh` command and return stdout, raising GhError on failure.
 
     ``stdin`` is fed to the command, for the `--body-file -` style options.
+    `gh api` calls go straight to GitHub over HTTPS when gh_http can send
+    them (#146), with the same output and error text; the rest run gh.
     """
+    if args and args[0] == "api" and gh_http.enabled():
+        try:
+            return gh_http.run(args, stdin, _find_gh)
+        except gh_http.Unsupported:
+            pass
+        except gh_http.ApiError as exc:
+            raise GhError(str(exc))
     # On Windows, suppress the console window that subprocess would otherwise pop up.
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
@@ -2441,7 +2452,8 @@ def fetch_dispatch_spec(
     """
     endpoint = f"repos/{{owner}}/{{repo}}/contents/{path}"
     if ref:
-        endpoint += f"?ref={ref}"
+        # Quoted: a branch name may hold & + # or spaces.
+        endpoint += f"?ref={quote(ref, safe='')}"
     raw = _api(
         [endpoint, "-H", "Accept: application/vnd.github.raw"],
         repo,
@@ -3765,6 +3777,13 @@ def _graphql(query: str, variables: dict | None = None) -> dict:
     payload: dict = {"query": query}
     if variables:
         payload["variables"] = variables
+    if gh_http.enabled():
+        try:
+            return gh_http.graphql(json.dumps(payload), _find_gh)
+        except gh_http.Unsupported:
+            pass
+        except gh_http.ApiError as exc:
+            raise GhError(str(exc))
     try:
         result = subprocess.run(
             [_find_gh(), "api", "graphql", "--input", "-"],
@@ -4193,6 +4212,7 @@ def switch_account(login: str, host: str = "github.com") -> None:
     global _login
     _run_gh(["auth", "switch", "--hostname", host, "--user", login])
     _login = None  # current_login() must ask again
+    gh_http.forget_token()
     forget_repo_parents()
 
 

@@ -236,12 +236,12 @@ def test_tags_runs_and_workflows_are_shaped_from_real_replies():
     workflows = gh_data.fetch_workflows(BUSY_REPO)
     # An old workflow GitHub still lists can have no path (cli/cli's disabled "Go").
     assert workflows and all(w.id and w.name and w.url for w in workflows)
-    assert any(w.path.startswith(".github/workflows/") for w in workflows)
+    assert any((w.path or "").startswith(".github/workflows/") for w in workflows)
 
 
-def test_readme_and_who_is_signed_in_from_real_replies():
+def test_readme_and_who_is_signed_in_from_real_replies(monkeypatch):
     assert gh_data.fetch_readme_path(BUSY_REPO)
-    gh_data._login = None
+    monkeypatch.setattr(gh_data, "_login", None)
     if os.environ.get("GITHUB_ACTIONS"):
         # The workflow's own token is no user: GitHub refuses `user` (403
         # "Resource not accessible by integration"). That must still come
@@ -252,21 +252,34 @@ def test_readme_and_who_is_signed_in_from_real_replies():
         assert gh_data.current_login()
 
 
-def test_the_shaped_calls_go_direct():
-    # None of them needs gh any more: no jq filter left in their arguments.
-    calls = []
-    real = gh_data._run_gh
+def test_the_shaped_calls_go_direct_against_real_replies(monkeypatch):
+    # The fallback to gh happens inside _run_gh, so watch for gh processes
+    # themselves: reading the token may start one; no `gh api` may.
+    import subprocess
+    started = []
+    real_run = subprocess.run
 
-    def spy(args, stdin=None):
-        calls.append(args)
-        return real(args, stdin)
-    gh_data._run_gh = spy
-    try:
-        gh_data.fetch_commits(BUSY_REPO, limit=2)
-        gh_data.fetch_releases(BUSY_REPO, limit=2)
-        gh_data.fetch_tags(BUSY_REPO, limit=2)
-        gh_data.fetch_workflow_runs(BUSY_REPO, limit=2)
-    finally:
-        gh_data._run_gh = real
-    assert calls and not [c for c in calls if "-q" in c or "--jq" in c]
-    assert all(c[0] == "api" for c in calls)
+    def watch(cmd, *a, **kw):
+        started.append(list(cmd))
+        return real_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", watch)
+
+    commits = gh_data.fetch_commits(BUSY_REPO, limit=2)
+    gh_data.fetch_commit_files(BUSY_REPO, commits[0].sha)
+    gh_data.fetch_releases(BUSY_REPO, limit=2)
+    gh_data.fetch_tags(BUSY_REPO, limit=2)
+    runs = gh_data.fetch_workflow_runs(BUSY_REPO, limit=5)
+    gh_data.fetch_run_artifacts(BUSY_REPO, runs[0].run_id)
+    gh_data.fetch_workflows(BUSY_REPO)
+    gh_data.fetch_environments(BUSY_REPO)
+    default = gh_data.fetch_default_branch(BUSY_REPO)
+    result = gh_data.fetch_compare(BUSY_REPO, f"{default}~3", default)
+    assert gh_data.is_branch(BUSY_REPO, default) is True
+
+    gh_api = [c for c in started if "api" in c[1:2]]
+    assert gh_api == [], f"these still ran gh: {gh_api}"
+    # The comparison really came back shaped. ~3 is three first-parent steps,
+    # so merges bring more commits than that; none behind, each one listed.
+    assert result.ahead_by >= 3 and result.behind_by == 0
+    assert len(result.commits) == min(result.ahead_by, gh_data.COMPARE_MAX_COMMITS)
+    assert all(c.message and c.author for c in result.commits)

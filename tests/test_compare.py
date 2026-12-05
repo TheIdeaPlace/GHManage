@@ -391,12 +391,14 @@ def test_p_says_what_isnt_a_branch_instead_of_offering_the_form():
 
 
 def test_is_branch(fake_gh):
-    fake_gh.route("heads/yes", "refs/heads/yes")
+    fake_gh.route("heads/yes", "")       # --silent: an answer, nothing printed
     fake_gh.route("heads/tag", GhError("gh: Not Found (HTTP 404)"))
     fake_gh.route("heads/down", GhError("gh: server error (HTTP 502)"))
     assert gh_data.is_branch("o/r", "yes") is True
     assert gh_data.is_branch("o/r", "tag") is False
     assert gh_data.is_branch("o/r", "down") is None
+    # No jq filter: one would send the call back through gh.
+    assert fake_gh.calls[0] == ["api", "repos/o/r/git/ref/heads/yes", "--silent"]
 
 
 def test_whole_file_of_another_owners_head_says_so():

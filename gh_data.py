@@ -2580,8 +2580,6 @@ def _compare_commits(rows, branch: str) -> list["Commit"]:
     return commits
 
 
-
-
 def fetch_compare(repo: Optional[str], base: str, head: str) -> CompareResult:
     """Compare two refs (branches/tags/SHAs) via the GitHub compare API: the
     counts, the commits each way, the files head changed since the two parted,

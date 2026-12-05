@@ -608,9 +608,57 @@ def test_a_failed_default_branch_lookup_is_tried_again(fake_gh):
 
 @pytest.mark.parametrize("reply", [{"default_branch": None}, {}, []])
 def test_no_default_branch_in_the_reply_is_none(fake_gh, reply):
-    # jq printed "null" for a missing .default_branch; now it is simply none.
+    # A missing default_branch is none, as it was with jq.
     fake_gh.route(_REPO_ROUTE, reply)
     assert gh_data.fetch_default_branch("o/r") == ""
+
+
+# ── Every call that used a jq filter now goes direct (#146) ─────────────
+
+_CONVERTED = {
+    "commits": lambda: gh_data.fetch_commits("o/r"),
+    "commit detail": lambda: gh_data.fetch_commit_detail("o/r", "abc"),
+    "branch tip": lambda: gh_data._fetch_commit_info("o/r", "abc"),
+    "default branch": lambda: gh_data.fetch_default_branch("o/r"),
+    "tags": lambda: gh_data.fetch_tags("o/r"),
+    "releases": lambda: gh_data.fetch_releases("o/r"),
+    "release assets": lambda: gh_data.fetch_release_assets("o/r", 5, "v1"),
+    "runs": lambda: gh_data.fetch_workflow_runs("o/r"),
+    "artifacts": lambda: gh_data.fetch_run_artifacts("o/r", 5),
+    "workflows": lambda: gh_data.fetch_workflows("o/r"),
+    "environments": lambda: gh_data.fetch_environments("o/r"),
+    "compare": lambda: gh_data.fetch_compare("o/r", "main", "dev"),
+    "is_branch": lambda: gh_data.is_branch("o/r", "dev"),
+    "commit files": lambda: gh_data.fetch_commit_files("o/r", "abc"),
+    "readme": lambda: gh_data.fetch_readme_path("o/r"),
+    "pages builds": lambda: gh_data.fetch_pages_builds("o/r"),
+    "deployment state": lambda: gh_data._deployment_state("o/r", 1),
+    "pages files": lambda: gh_data.fetch_pages_files(
+        "o/r", gh_data.PagesSite(url="https://o.github.io/r", source_branch="main")),
+    "can change items": lambda: gh_data.can_change_items("o/r"),
+    "current login": lambda: gh_data.current_login(),
+}
+
+
+@pytest.mark.parametrize("name", list(_CONVERTED))
+def test_converted_calls_are_ones_gh_http_sends_itself(fake_gh, name):
+    # A call gh_http can't parse (a jq filter, a placeholder left in, an
+    # unknown option) would quietly run gh again: slow, but no test fails.
+    import gh_http
+
+    def reply(args):
+        if "compare/main...dev" in " ".join(args):
+            return {"ahead_by": 1, "behind_by": 1, "commits": [], "files": []}  # asks both ways
+        if args[1:2] == ["user"]:
+            return {"login": "octo"}
+        return {}
+    fake_gh.route("api", reply)
+    fake_gh.route("pulls?", [])
+    _CONVERTED[name]()
+    api_calls = [c for c in fake_gh.calls if c[0] == "api"]
+    assert api_calls
+    for call in api_calls:
+        gh_http.parse(call, stdin="{}")   # raises Unsupported if gh would be needed
 
 
 def _asked_branches(fake):

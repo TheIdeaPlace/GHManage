@@ -27,6 +27,7 @@ import settings  # noqa: E402
 _REAL_RUN_GH = gh_data._run_gh
 _REAL_GRAPHQL = gh_data._graphql
 _REAL_TRANSPORT = gh_http._transport
+_REAL_READ_TOKEN = gh_http._read_token
 
 
 class FakeGh:
@@ -107,6 +108,12 @@ def _isolated(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(gh_http, "_token", None)
     monkeypatch.setattr(gh_http, "_tls_refused", False)
     monkeypatch.setattr(gh_http, "_no_token_until", 0.0)
+    monkeypatch.setattr(gh_http, "_token_read_at", 0.0)
+    monkeypatch.setattr(gh_http, "_hosts_seen", None)
+    monkeypatch.setattr(gh_http, "_hosts_checked_at", 0.0)
+    monkeypatch.setattr(gh_http, "_bad_token", None)
+    monkeypatch.setattr(gh_http, "_bad_until", 0.0)
+    monkeypatch.setattr(gh_http, "_idle", [])
     monkeypatch.setattr(gh_http, "_transport", _no_network)
     monkeypatch.setattr(gh_http, "_read_token", _no_token_read)
     # Not whichever screen reader the developer happens to be running.
@@ -134,6 +141,13 @@ def real_graphql():
 def real_transport():
     """The genuine gh_http._transport. Only for the live GitHub checks."""
     return _REAL_TRANSPORT
+
+
+@pytest.fixture
+def real_read_token():
+    """The genuine gh_http._read_token (asks gh). Only for tests that fake
+    subprocess.run, and the live GitHub checks."""
+    return _REAL_READ_TOKEN
 
 
 @pytest.fixture

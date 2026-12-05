@@ -29,12 +29,13 @@ BUSY_REPO = os.environ.get("GHMANAGE_LIVE_REPO", "cli/cli")
 
 
 @pytest.fixture(autouse=True)
-def real_gh(monkeypatch, real_run_gh, real_graphql, real_transport):
+def real_gh(monkeypatch, real_run_gh, real_graphql, real_transport, real_read_token):
     """Undo conftest's fakes: these tests are about the real thing, sent
     the way the app sends it (gh_http directly, gh for the rest)."""
     monkeypatch.setattr(gh_data, "_run_gh", real_run_gh)
     monkeypatch.setattr(gh_data, "_graphql", real_graphql)
     monkeypatch.setattr(gh_http, "_transport", real_transport)
+    monkeypatch.setattr(gh_http, "_read_token", real_read_token)
     monkeypatch.delenv("GHMANAGE_TRANSPORT", raising=False)
 
 

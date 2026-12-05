@@ -28,6 +28,7 @@ import http.client
 import json
 import os
 import re
+import select
 import ssl
 import subprocess
 import sys
@@ -172,7 +173,14 @@ def _api_path(path: str) -> str:
         path = parts.path + (f"?{parts.query}" if parts.query else "")
     if "{" in path:
         raise Unsupported("placeholder in path")   # gh fills it from the git repo here
-    return "/" + path.lstrip("/")
+    # http.client sends the request line as ASCII; a branch called "café"
+    # or "my branch" in ?ref= would otherwise fail. Percent-encode what
+    # isn't printable ASCII, as Go's URL escaping does; what's already
+    # encoded (%xx) is left alone.
+    return "/" + quote(path.lstrip("/"), safe=_URL_SAFE)
+
+
+_URL_SAFE = "".join(chr(c) for c in range(0x21, 0x7F))   # printable ASCII but space
 
 
 def _parse_fields(raw_fields: list[str], magic_fields: list[str]) -> dict:
@@ -328,23 +336,73 @@ def _read_token(find_gh: Callable[[], str]) -> str:
 _NO_TOKEN_SECONDS = 30.0
 _no_token_until = 0.0
 
+# gh's account can change outside the app: `gh auth switch`, `login`,
+# `logout` or `refresh -s <scope>` in a terminal. Every gh call used to see
+# that at once, so the token must not outlive it. gh rewrites hosts.yml for
+# each of those, which a stat (checked every couple of seconds) notices;
+# anything that slips past that is caught by reading the token again once
+# it is a minute old.
+_TOKEN_MAX_AGE = 60.0
+_HOSTS_CHECK_SECONDS = 2.0
+_token_read_at = 0.0
+_hosts_seen: Optional[tuple[int, int]] = None
+_hosts_checked_at = 0.0
+
+
+def _hosts_file() -> str:
+    """gh's hosts.yml, where go-gh's ConfigDir puts it."""
+    if os.environ.get("GH_CONFIG_DIR"):
+        folder = os.environ["GH_CONFIG_DIR"]
+    elif os.environ.get("XDG_CONFIG_HOME"):
+        folder = os.path.join(os.environ["XDG_CONFIG_HOME"], "gh")
+    elif sys.platform == "win32" and os.environ.get("APPDATA"):
+        folder = os.path.join(os.environ["APPDATA"], "GitHub CLI")
+    else:
+        folder = os.path.join(os.path.expanduser("~"), ".config", "gh")
+    return os.path.join(folder, "hosts.yml")
+
+
+def _hosts_stamp() -> Optional[tuple[int, int]]:
+    try:
+        st = os.stat(_hosts_file())
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def _token_is_current(now: float) -> bool:
+    global _hosts_checked_at
+    if now - _token_read_at >= _TOKEN_MAX_AGE:
+        return False
+    if now - _hosts_checked_at >= _HOSTS_CHECK_SECONDS:
+        _hosts_checked_at = now
+        if _hosts_stamp() != _hosts_seen:
+            return False
+    return True
+
 
 def token(find_gh: Callable[[], str]) -> str:
-    global _token, _no_token_until
+    global _token, _no_token_until, _token_read_at, _hosts_seen, _hosts_checked_at
     with _token_lock:
+        now = _clock()
+        if _token is not None and not _token_is_current(now):
+            _token = None
         if _token is None:
-            if _clock() < _no_token_until:
+            if now < _no_token_until:
                 raise Unsupported("no token (recently)")
+            seen = _hosts_stamp()     # before reading: a change during the read shows next time
             try:
                 _token = _read_token(find_gh)
             except Unsupported:
-                _no_token_until = _clock() + _NO_TOKEN_SECONDS
+                _no_token_until = now + _NO_TOKEN_SECONDS
                 raise
+            _token_read_at = _hosts_checked_at = now
+            _hosts_seen = seen
         return _token
 
 
 def forget_token() -> None:
-    """After an account switch, or when GitHub turns the token down."""
+    """After an account switch, a permission added, or a refused token."""
     global _token, _no_token_until
     with _token_lock:
         _token = None
@@ -429,15 +487,29 @@ def _clock() -> float:
     return time.monotonic()
 
 
+def _looks_closed(conn: http.client.HTTPSConnection) -> bool:
+    """An idle connection with something to read has been closed by GitHub
+    (or a proxy): there is no request outstanding for it to answer."""
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+    except (OSError, ValueError):
+        return True
+    return bool(readable)
+
+
 def _take_connection() -> tuple[http.client.HTTPSConnection, bool]:
-    """An idle connection, or a new one; and whether it is new."""
+    """An idle connection that still looks open, or a new one; and whether
+    it is new."""
     stale = []
     conn = None
     with _pool_lock:
         now = _clock()
         while _idle:
             candidate, since = _idle.pop()
-            if now - since < _IDLE_SECONDS:
+            if now - since < _IDLE_SECONDS and not _looks_closed(candidate):
                 conn = candidate
                 break
             stale.append(candidate)
@@ -484,24 +556,43 @@ class Response:
         return ", ".join(v for k, v in self.headers if k.lower() == name)
 
 
+_DROPPED = (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError,
+            ConnectionAbortedError, http.client.CannotSendRequest,
+            http.client.ResponseNotReady)
+# Methods GitHub treats the same however many times they arrive.
+_REPEATABLE = {"GET", "HEAD", "PUT", "DELETE", "OPTIONS"}
+
+
+def _may_send_again(method: str, stage: str) -> bool:
+    """After a reused connection dropped: only when GitHub can't have acted.
+    The request didn't go out; or it did, no reply had begun, and it's one
+    that's safe to repeat. Never once a reply was being read."""
+    return stage == "send" or (stage == "reply" and method in _REPEATABLE)
+
+
 # The one place a request leaves the app; tests replace it.
 def _transport(method: str, path: str, body: Optional[bytes],
                headers: dict[str, str]) -> Response:
-    """Send on a kept-alive connection from the pool. A connection GitHub
-    closed while it sat idle is found out on reuse, before any reply; then a
-    new one is opened and the request sent once more."""
+    """Send on a kept-alive connection from the pool. One GitHub closed
+    while it sat idle is usually set aside before use (_looks_closed); one
+    found out only on use is replaced by a new connection, and the request
+    sent again if _may_send_again allows. The other idle connections waited
+    as long, so they go too."""
+    conn, fresh = _take_connection()
     for attempt in range(2):
-        conn, fresh = _take_connection()
+        stage = "send"
         try:
             conn.request(method, path, body=body, headers=headers)
+            stage = "reply"
             resp = conn.getresponse()
+            stage = "body"
             data = resp.read()
-        except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError,
-                ConnectionAbortedError, http.client.CannotSendRequest,
-                http.client.ResponseNotReady):
+        except _DROPPED:
             _close(conn)
-            if fresh or attempt:
+            if fresh or attempt or not _may_send_again(method, stage):
                 raise ApiError(_NET_ERROR)
+            close_connections()
+            conn, fresh = _new_connection(), True
             continue
         except ssl.SSLCertVerificationError:
             # Refused before anything was sent: gh, with the system's own
@@ -530,7 +621,9 @@ def _foreign_get(url: str, headers: dict[str, str]) -> Response:
     client drops Authorization when the host changes."""
     import urllib.error
     import urllib.request
-    safe = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+    # Nor gzip: urllib wouldn't unpack it.
+    safe = {k: v for k, v in headers.items()
+            if k.lower() not in ("authorization", "accept-encoding")}
     req = urllib.request.Request(url, headers=safe, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT, context=_ssl_context()) as resp:
@@ -544,7 +637,12 @@ def _foreign_get(url: str, headers: dict[str, str]) -> Response:
 def _send(method: str, path: str, body: Optional[bytes], headers: list[tuple[str, str]],
           find_gh: Callable[[], str]) -> Response:
     """With the token, following redirects as Go's client does, and once
-    more with a fresh token when GitHub says the one in hand is bad."""
+    more with a fresh token when GitHub says the one in hand is bad.
+
+    GitHub acts on nothing it answers 401, so sending again is safe. Once
+    a request has gone out, nothing here raises Unsupported: gh would send
+    it a second time."""
+    global _bad_token, _bad_until
     for attempt in range(2):
         tok = token(find_gh)
         sent = {k: v for k, v in headers}
@@ -555,10 +653,24 @@ def _send(method: str, path: str, body: Optional[bytes], headers: list[tuple[str
         resp = _follow(method, path, body, sent)
         if resp.status != 401 or attempt:
             return resp
+        if tok == _bad_token and _clock() < _bad_until:
+            return resp   # refused moments ago, and gh had nothing newer
         forget_token()
-        if token(find_gh) == tok:
-            return resp   # gh has nothing newer; the 401 stands
+        try:
+            fresh = token(find_gh)
+        except Unsupported:
+            return resp   # signed out meanwhile; the 401 says so
+        if fresh == tok:
+            # gh has nothing newer: a revoked token. Don't ask gh again on
+            # every call for a while (a process each, one at a time).
+            _bad_token, _bad_until = tok, _clock() + _BAD_TOKEN_SECONDS
+            return resp
     return resp
+
+
+_BAD_TOKEN_SECONDS = 30.0
+_bad_token: Optional[str] = None
+_bad_until = 0.0
 
 
 def _follow(method: str, path: str, body: Optional[bytes], sent: dict[str, str]) -> Response:
@@ -665,6 +777,22 @@ def _is_json(resp: Response) -> bool:
     return bool(_JSON_TYPE.search(resp.header("Content-Type")))
 
 
+def _header_block(resp: Response) -> str:
+    """The status line and headers, as gh -i prints them: names in Go's
+    canonical form, sorted, one line each with repeated values joined.
+    Content-Encoding and Content-Length are left out: they describe the
+    gzip on the wire, not the unpacked body below them."""
+    joined: dict[str, list[str]] = {}
+    for name, value in resp.headers:
+        canonical = "-".join(w[:1].upper() + w[1:].lower() for w in name.split("-"))
+        if canonical in ("Content-Encoding", "Content-Length"):
+            continue
+        joined.setdefault(canonical, []).append(value)
+    lines = [f"HTTP/1.1 {resp.status} {resp.reason}"]
+    lines += [f"{name}: {', '.join(values)}" for name, values in sorted(joined.items())]
+    return "\r\n".join(lines) + "\r\n\r\n"
+
+
 # ── What gh_data calls ───────────────────────────────────────────────
 
 
@@ -678,8 +806,7 @@ def run(args: list[str], stdin: Optional[str], find_gh: Callable[[], str]) -> st
         raise ApiError(_error_text(resp, _is_json(resp)), resp.status)
     out = ""
     if req.include:
-        out = f"HTTP/1.1 {resp.status} {resp.reason}\r\n"
-        out += "".join(f"{k}: {v}\r\n" for k, v in sorted(resp.headers)) + "\r\n"
+        out = _header_block(resp)
     if req.silent:
         return ""
     if resp.status == 204:

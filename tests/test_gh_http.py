@@ -23,11 +23,6 @@ def _find_gh() -> str:
     return "gh"
 
 
-# Taken at import, before conftest's autouse fixture replaces it with one
-# that fails: the tests of reading the token fake subprocess.run instead.
-_REAL_READ_TOKEN = gh_http._read_token
-
-
 class FakeGitHub:
     """Answers requests in order from ``replies``; keeps what was sent."""
 
@@ -42,6 +37,15 @@ class FakeGitHub:
         return self.replies.pop(0)
 
 
+def _hold_token(monkeypatch, tok: str) -> None:
+    """As if ``tok`` had just been read from gh."""
+    now = gh_http._clock()
+    monkeypatch.setattr(gh_http, "_token", tok)
+    monkeypatch.setattr(gh_http, "_token_read_at", now)
+    monkeypatch.setattr(gh_http, "_hosts_checked_at", now)
+    monkeypatch.setattr(gh_http, "_hosts_seen", gh_http._hosts_stamp())
+
+
 def _json(status: int, body, headers=(), reason="OK") -> Response:
     return Response(status, reason,
                     [("Content-Type", "application/json; charset=utf-8"), *headers],
@@ -54,7 +58,7 @@ def direct(monkeypatch, real_run_gh, real_graphql):
     _graphql, and GitHub faked: call the result with its replies."""
     monkeypatch.delenv("GHMANAGE_TRANSPORT", raising=False)
     monkeypatch.delenv("GH_HOST", raising=False)
-    monkeypatch.setattr(gh_http, "_token", "tok-1")
+    _hold_token(monkeypatch, "tok-1")
     monkeypatch.setattr(gh_data, "_run_gh", real_run_gh)
     monkeypatch.setattr(gh_data, "_graphql", real_graphql)
 
@@ -283,14 +287,14 @@ def test_switching_accounts_forgets_the_token(direct, monkeypatch):
     assert gh_http._token is None
 
 
-def test_read_token_asks_gh(monkeypatch):
+def test_read_token_asks_gh(monkeypatch, real_read_token):
     seen = []
 
     def fake_run(cmd, **kw):
         seen.append(cmd)
         return SimpleNamespace(returncode=0, stdout="gho_abc\n", stderr="")
     monkeypatch.setattr(gh_http.subprocess, "run", fake_run)
-    assert _REAL_READ_TOKEN(lambda: "C:/gh.exe") == "gho_abc"
+    assert real_read_token(lambda: "C:/gh.exe") == "gho_abc"
     assert seen == [["C:/gh.exe", "auth", "token", "--hostname", "github.com"]]
 
 
@@ -299,10 +303,10 @@ def test_read_token_asks_gh(monkeypatch):
     SimpleNamespace(returncode=0, stdout="", stderr=""),
     SimpleNamespace(returncode=0, stdout="two words", stderr=""),
 ])
-def test_no_token_means_gh_does_it(monkeypatch, result):
+def test_no_token_means_gh_does_it(monkeypatch, result, real_read_token):
     monkeypatch.setattr(gh_http.subprocess, "run", lambda cmd, **kw: result)
     with pytest.raises(Unsupported):
-        _REAL_READ_TOKEN(_find_gh)
+        real_read_token(_find_gh)
 
 
 def test_without_a_token_the_call_goes_through_gh(direct, monkeypatch):
@@ -430,8 +434,10 @@ def test_foreign_get_never_sends_the_token(monkeypatch):
         seen["headers"] = {k.lower(): v for k, v in req.header_items()}
         return FakeResp()
     monkeypatch.setattr(urllib.request, "urlopen", fake_open)
-    gh_http._foreign_get("https://objects.example.com/b", {"Authorization": "token t", "Accept": "*/*"})
+    gh_http._foreign_get("https://objects.example.com/b",
+                         {"Authorization": "token t", "Accept": "*/*", "Accept-Encoding": "gzip"})
     assert "authorization" not in seen["headers"] and seen["headers"]["accept"] == "*/*"
+    assert "accept-encoding" not in seen["headers"]   # urllib wouldn't unpack it
 
 
 # ── GraphQL ──────────────────────────────────────────────────────────
@@ -465,23 +471,38 @@ def test_graphql_json_error_body_is_returned_like_gh_did(direct, monkeypatch):
 
 
 class FakeConn:
-    def __init__(self, fail: list[BaseException], body=b"{}", headers=(), will_close=False):
+    """``fail`` raises on sending; ``fail_reply`` while waiting for the
+    reply (the request has gone out); ``fail_body`` while reading it."""
+
+    def __init__(self, fail: list[BaseException], body=b"{}", headers=(), will_close=False,
+                 fail_reply=(), fail_body=()):
         self.fail = fail
+        self.fail_reply = list(fail_reply)
+        self.fail_body = list(fail_body)
         self.body = body
         self.headers = list(headers)
         self.will_close = will_close
         self.closed = False
         self.requests = 0
+        self.sent: list[tuple[str, str]] = []
 
-    def request(self, *a, **k):
+    def request(self, method, path, *a, **k):
         self.requests += 1
         if self.fail:
             raise self.fail.pop(0)
+        self.sent.append((method, path))
 
     def getresponse(self):
+        if self.fail_reply:
+            raise self.fail_reply.pop(0)
         conn = self
+
+        def read():
+            if conn.fail_body:
+                raise conn.fail_body.pop(0)
+            return conn.body
         return SimpleNamespace(status=200, reason="OK", will_close=conn.will_close,
-                               read=lambda: conn.body, getheaders=lambda: conn.headers,
+                               read=read, getheaders=lambda: conn.headers,
                                getheader=lambda n, d=None: dict(conn.headers).get(n, d))
 
     def close(self):
@@ -513,9 +534,77 @@ def test_the_connection_is_kept_for_the_next_request(conns):
 def test_a_connection_closed_while_idle_is_opened_again(conns):
     conns.plan += [FakeConn([]), FakeConn([])]
     gh_http._transport("GET", "/a", None, {})
-    conns.made[0].fail.append(http.client.RemoteDisconnected("idle"))
+    conns.made[0].fail_reply.append(http.client.RemoteDisconnected("idle"))
     assert gh_http._transport("GET", "/b", None, {}).status == 200
     assert len(conns.made) == 2 and conns.made[0].closed
+    assert conns.made[1].sent == [("GET", "/b")]
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+def test_a_write_that_went_out_is_never_sent_again(conns, method):
+    # The request reached the socket; whether GitHub acted can't be known,
+    # so a comment or label isn't risked twice.
+    conns.plan += [FakeConn([]), FakeConn([])]
+    gh_http._transport("GET", "/a", None, {})
+    conns.made[0].fail_reply.append(http.client.RemoteDisconnected("idle"))
+    with pytest.raises(gh_http.ApiError, match="error connecting"):
+        gh_http._transport(method, "/repos/o/r/issues/1/comments", b"{}", {})
+    assert len(conns.made) == 1 and conns.made[0].sent.count((method, "/repos/o/r/issues/1/comments")) == 1
+
+
+@pytest.mark.parametrize("method", ["POST", "GET"])
+def test_a_request_that_never_went_out_is_sent_on_a_new_connection(conns, method):
+    conns.plan += [FakeConn([]), FakeConn([])]
+    gh_http._transport("GET", "/a", None, {})
+    conns.made[0].fail.append(BrokenPipeError())
+    assert gh_http._transport(method, "/x", b"{}", {}).status == 200
+    assert conns.made[1].sent == [(method, "/x")]
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_nothing_is_sent_again_once_a_reply_was_being_read(conns, method):
+    conns.plan += [FakeConn([]), FakeConn([])]
+    gh_http._transport("GET", "/a", None, {})
+    conns.made[0].fail_body.append(ConnectionResetError())
+    with pytest.raises(gh_http.ApiError):
+        gh_http._transport(method, "/x", None, {})
+    assert len(conns.made) == 1
+
+
+def test_the_retry_takes_a_new_connection_not_another_idle_one(conns):
+    # Both idle connections waited as long; the second is as likely dead.
+    second_idle = FakeConn([http.client.RemoteDisconnected("also idle")])
+    first_idle = FakeConn([], fail_reply=[http.client.RemoteDisconnected("idle")])
+    gh_http._give_back(second_idle)
+    gh_http._give_back(first_idle)
+    conns.plan.append(FakeConn([]))
+    assert gh_http._transport("GET", "/x", None, {}).status == 200
+    assert conns.made[0].sent == [("GET", "/x")]
+    assert second_idle.closed and second_idle.sent == []
+    assert [c for c, _ in gh_http._idle] == [conns.made[0]]
+
+
+def test_an_idle_connection_github_closed_is_set_aside_before_use(conns, monkeypatch):
+    closed_one = FakeConn([])
+    gh_http._give_back(closed_one)
+    monkeypatch.setattr(gh_http, "_looks_closed", lambda c: c is closed_one)
+    conns.plan.append(FakeConn([]))
+    gh_http._transport("POST", "/x", b"{}", {})
+    assert closed_one.sent == [] and closed_one.closed
+    assert conns.made[0].sent == [("POST", "/x")]
+
+
+def test_looks_closed_reads_the_socket():
+    import socket
+    a, b = socket.socketpair()
+    try:
+        conn = SimpleNamespace(sock=a)
+        assert not gh_http._looks_closed(conn)          # idle, nothing waiting
+        b.close()                                       # the far end hangs up
+        assert gh_http._looks_closed(conn)
+        assert not gh_http._looks_closed(SimpleNamespace(sock=None))   # not connected yet
+    finally:
+        a.close()
 
 
 def test_a_new_connection_that_fails_is_not_tried_again(conns):
@@ -671,3 +760,127 @@ def test_a_tls_proxy_is_left_to_gh(no_proxy_env):
     no_proxy_env.setenv("HTTPS_PROXY", "https://proxy.local:443")
     with pytest.raises(Unsupported):
         gh_http._proxy()
+
+
+# ── gh's sign-in changing outside the app ────────────────────────────
+
+
+@pytest.fixture
+def hosts(monkeypatch, tmp_path):
+    """gh's config folder in a temp dir, a clock to move, and token reads
+    that hand out tok-1, tok-2, … in turn."""
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path))
+    hosts_file = tmp_path / "hosts.yml"
+    hosts_file.write_text("github.com:\n    user: a\n")
+    now = [1000.0]
+    monkeypatch.setattr(gh_http, "_clock", lambda: now[0])
+    reads = []
+    monkeypatch.setattr(gh_http, "_read_token",
+                        lambda find: reads.append(1) or f"tok-{len(reads)}")
+    return SimpleNamespace(file=hosts_file, now=now, reads=reads)
+
+
+def test_hosts_file_location(monkeypatch):
+    for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GH_CONFIG_DIR", "/cfg/gh")
+    assert gh_http._hosts_file().replace("\\", "/") == "/cfg/gh/hosts.yml"
+    monkeypatch.delenv("GH_CONFIG_DIR")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/xdg")
+    assert gh_http._hosts_file().replace("\\", "/") == "/xdg/gh/hosts.yml"
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    monkeypatch.setattr(gh_http.sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", "C:/Users/u/AppData/Roaming")
+    assert gh_http._hosts_file().replace("\\", "/") == "C:/Users/u/AppData/Roaming/GitHub CLI/hosts.yml"
+
+
+def test_the_token_is_kept_while_gh_is_unchanged(hosts):
+    assert gh_http.token(_find_gh) == "tok-1"
+    hosts.now[0] += 30
+    assert gh_http.token(_find_gh) == "tok-1"
+    assert len(hosts.reads) == 1
+
+
+def test_a_switch_in_a_terminal_is_noticed(hosts):
+    # `gh auth switch` (or login, logout, refresh -s) rewrites hosts.yml.
+    assert gh_http.token(_find_gh) == "tok-1"
+    hosts.file.write_text("github.com:\n    user: b\n    users:\n        a:\n        b:\n")
+    hosts.now[0] += gh_http._HOSTS_CHECK_SECONDS
+    assert gh_http.token(_find_gh) == "tok-2"
+
+
+def test_the_token_is_read_again_once_a_minute_old(hosts):
+    assert gh_http.token(_find_gh) == "tok-1"
+    hosts.now[0] += gh_http._TOKEN_MAX_AGE
+    assert gh_http.token(_find_gh) == "tok-2"
+
+
+def test_the_hosts_file_isnt_checked_on_every_call(hosts, monkeypatch):
+    gh_http.token(_find_gh)
+    stats = []
+    real = gh_http._hosts_stamp
+    monkeypatch.setattr(gh_http, "_hosts_stamp", lambda: stats.append(1) or real())
+    for _ in range(5):
+        gh_http.token(_find_gh)
+    assert stats == []
+
+
+def test_permissions_recheck_reads_the_token_again(monkeypatch):
+    # After `gh auth refresh -s …` from the Permissions box.
+    import permissions
+    monkeypatch.setattr(gh_http, "_token", "old")
+    monkeypatch.setattr(gh_data, "_run_gh", lambda args, stdin=None: "HTTP/1.1 200 OK\r\n\r\n{}")
+    permissions.fetch_state()
+    assert gh_http._token is None
+
+
+def test_a_401_with_gh_now_signed_out_isnt_sent_again_through_gh(direct, monkeypatch):
+    def signed_out(find):
+        raise Unsupported("no token")
+    monkeypatch.setattr(gh_http, "_read_token", signed_out)
+    direct(_json(401, {"message": "Bad credentials"}))
+    monkeypatch.setattr(gh_data.subprocess, "run",
+                        lambda *a, **k: pytest.fail("gh would send it a second time"))
+    with pytest.raises(gh_data.GhError, match=r"Bad credentials \(HTTP 401\)"):
+        gh_data._run_gh(["api", "-X", "POST", "x", "--input", "-"], "{}")
+
+
+def test_a_revoked_token_doesnt_ask_gh_on_every_call(direct, monkeypatch):
+    reads = []
+    monkeypatch.setattr(gh_http, "_read_token", lambda find: reads.append(1) or "tok-1")
+    refused = _json(401, {"message": "Bad credentials"})
+    fake = direct(refused, refused, refused)
+    for _ in range(3):
+        with pytest.raises(gh_data.GhError):
+            gh_data._run_gh(["api", "user"])
+    assert len(reads) == 1 and len(fake.sent) == 3
+
+
+# ── Addresses http.client can't send as they are ─────────────────────
+
+
+@pytest.mark.parametrize("given, sent", [
+    ("repos/o/r/contents/.github/workflows/ci.yml?ref=café",
+     "/repos/o/r/contents/.github/workflows/ci.yml?ref=caf%C3%A9"),
+    ("repos/o/r/contents/a.yml?ref=my branch", "/repos/o/r/contents/a.yml?ref=my%20branch"),
+    ("repos/o/r/labels/good%20first%20issue", "/repos/o/r/labels/good%20first%20issue"),
+    ("search/issues?q=a+b&page=2", "/search/issues?q=a+b&page=2"),
+])
+def test_addresses_are_percent_encoded_like_go(given, sent):
+    assert gh_http.parse(["api", given]).path == sent
+    sent.encode("ascii")
+
+
+# ── -i output ────────────────────────────────────────────────────────
+
+
+def test_header_block_reads_like_gh():
+    resp = Response(200, "OK", [("content-type", "application/json"), ("Content-Encoding", "gzip"),
+                                ("Content-Length", "123"), ("x-ratelimit-remaining", "4999"),
+                                ("Vary", "Accept"), ("vary", "Accept-Encoding")], b"")
+    assert gh_http._header_block(resp).split("\r\n") == [
+        "HTTP/1.1 200 OK",
+        "Content-Type: application/json",
+        "Vary: Accept, Accept-Encoding",
+        "X-Ratelimit-Remaining: 4999",
+        "", ""]

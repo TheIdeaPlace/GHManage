@@ -15,6 +15,7 @@ on:
     branches: [main]
     paths:
       - gh_data.py
+      - gh_http.py
       - tests/test_live_github.py
       - .github/workflows/live-github.yml
 

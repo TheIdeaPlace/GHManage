@@ -11,15 +11,19 @@ and CI workflow runs. It is designed specifically to be **screen-reader-friendly
 patronizing: keyboard-first navigation, a "Full mode" that includes field names in list rows,
 status-bar announcements, and comment navigation via Alt+N/Alt+P.
 
-The app shells out to the **`gh` CLI** for all GitHub operations (issues, PRs, repos) and uses
-the **GitHub REST API** (via `gh api`) for git metadata that `gh` doesn't have first-class commands
-for (branches, commits, tags, compare, workflow runs).
+The app uses the **`gh` CLI** for signing in, switching accounts and its own commands (`gh issue
+list`, `gh pr merge`, `gh run download`, …), and the **GitHub REST and GraphQL APIs** for the rest
+(branches, commits, tags, compare, workflow runs, discussions, …). Those API calls are written as
+`gh api` calls; `gh_http.py` sends them straight to api.github.com over HTTPS with gh's token, and
+gh runs only what `gh_http` can't send itself.
 
 ## Architecture
 
 ```
 ghviewer.py   — UI layer (wxPython). All event handlers, menus, dialogs, list population.
 gh_data.py    — Data layer. All `gh` CLI and `gh api` calls, data classes, parsing.
+gh_http.py    — `gh api` requests sent over HTTPS from inside the app (no wx, no gh_data):
+                the same stdout and error text gh gives, or Unsupported so gh runs instead.
 compareview.py — A comparison in words (no wx): name, relation, summary, list_said, its
                 lists (lists_of, first_list, next_list) and pull_prefill.
 diffview.py   — A changed file as text to read (no wx). Lines are marked by app-kit's
@@ -44,7 +48,7 @@ This separation is critical — keep it.
 ### Data flow
 
 1. User selects a repo → `ghviewer` calls `gh_data.fetch_*` in a background thread
-2. `gh_data` shells out to `gh` (or `gh api`), parses JSON, returns `Item` / `Branch` / `Commit` objects
+2. `gh_data` runs `gh` or sends the `gh api` request itself (`gh_http`), parses JSON, returns `Item` / `Branch` / `Commit` objects
 3. `ghviewer` receives results via `wx.CallAfter` and populates the ListCtrl + details panel
 
 ### Threading model
@@ -57,7 +61,25 @@ UI thread via `wx.CallAfter`. Never touch wx widgets from a worker thread.
 ### gh_data.py
 
 - `Item` — dataclass for issues/PRs. Has `to_row(columns)`, a dict of column id to value.
-- `_run_gh(args)` — runs `gh` subprocess, returns stdout, raises `GhError` on failure.
+- `_run_gh(args)` — runs `gh`, returns stdout, raises `GhError` on failure. A `gh api` call goes
+  through `gh_http.run` instead when it can (same stdout, same error text); `_graphql` likewise
+  through `gh_http.graphql`.
+
+### gh_http.py
+
+- `parse(args, stdin)` builds the request gh api would (gh's rules for `-f`/`-F`, `key[sub]=`,
+  GET fields as a sorted query, `--input -`, `-H`, `-i`, `--silent`). Anything else (`-q`/`--jq`,
+  `{owner}/{repo}` placeholders, `@file`, another host) raises `Unsupported` before anything is
+  sent, and `_run_gh` runs gh.
+- Errors read as gh's: `gh: <message> (HTTP <status>)`, gh's "needs the "x" scope" line, the SSO
+  line. Callers rely on that text (`_is_not_found`, `_is_timeout`, `_scope_error`, …).
+- Token: `gh auth token`, in memory only; read again after `switch_account` or a 401. No token →
+  `Unsupported` (gh then says how to sign in), not asked again for 30 seconds.
+- Connections: a pool of kept-alive connections any thread can take (fetches run on short-lived
+  pool threads); one TLS context, the system store (certifi on the Mac). A refused certificate
+  hands that call and the rest of the session to gh.
+- `GHMANAGE_TRANSPORT=gh` sends everything through gh — for a stand-in gh with made-up data.
+  `GH_HOST` other than github.com does too.
 - `fetch_issues(repo, state, limit)` / `fetch_prs(repo, state, limit)` — list issues/PRs.
 - `fetch_branches(repo, limit)` — list branches via REST API.
 - `fetch_commits(repo, branch, limit)` — list commits, optionally for a specific branch.
@@ -603,7 +625,14 @@ in `tests/` talks to GitHub:
 - `app_data` points favorites and pinned repos at a temp folder.
 - An autouse fixture covers every test regardless: `_run_gh` fails if called
   without `fake_gh`, and `APPDATA`/`HOME` point at a temp folder. Tests of
-  `_run_gh` itself take `real_run_gh` and patch `subprocess.run`.
+  `_run_gh` itself take `real_run_gh` and patch `subprocess.run`. It also sets
+  `GHMANAGE_TRANSPORT=gh` and makes `gh_http._transport` fail, so nothing goes
+  out over HTTPS.
+- `test_gh_http.py` turns the direct route back on with a fake `_transport`
+  (the `direct` fixture) or fake connections (`conns`).
+- `test_live_github.py` (the live-github workflow, or `GHMANAGE_LIVE_GITHUB=1`
+  with `GH_TOKEN` set) asks real GitHub, and checks the direct route and gh
+  give the same replies and the same error text.
 - `test_ghviewer.py` calls frame methods (details panel, comment navigation,
   favorites) on a `SimpleNamespace` stand-in, so no window is opened. It needs
   wx importable and skips otherwise.

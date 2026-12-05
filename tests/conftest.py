@@ -20,11 +20,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gh_data  # noqa: E402
+import gh_http  # noqa: E402
 import settings  # noqa: E402
 
 # Kept before any fixture swaps it out, for the tests of _run_gh itself.
 _REAL_RUN_GH = gh_data._run_gh
 _REAL_GRAPHQL = gh_data._graphql
+_REAL_TRANSPORT = gh_http._transport
 
 
 class FakeGh:
@@ -66,6 +68,10 @@ class FakeGh:
         return [c for c in self.calls if fragment in " ".join(c)]
 
 
+def _no_network(*args, **kwargs):
+    raise AssertionError("test reached GitHub over HTTPS — replace gh_http._transport")
+
+
 def _no_real_gh(args, stdin=None):
     raise AssertionError(
         f"test reached the real gh CLI: gh {' '.join(args)} — use the fake_gh fixture"
@@ -90,6 +96,14 @@ def _isolated(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(gh_data, "_repo_parents", {})  # fork answers too
     monkeypatch.setattr(settings, "_session", {})  # each test starts with no choices made
     monkeypatch.delenv("GHMANAGE_GH_PATH", raising=False)
+    # The genuine _run_gh (tests that patch subprocess.run) takes the gh
+    # route, and nothing reaches GitHub over HTTPS: gh_http's own tests
+    # replace _transport and turn the direct route back on.
+    monkeypatch.setenv("GHMANAGE_TRANSPORT", "gh")
+    monkeypatch.setattr(gh_http, "_token", None)
+    monkeypatch.setattr(gh_http, "_tls_refused", False)
+    monkeypatch.setattr(gh_http, "_no_token_until", 0.0)
+    monkeypatch.setattr(gh_http, "_transport", _no_network)
     # Not whichever screen reader the developer happens to be running.
     import speech
     monkeypatch.setattr(speech, "jaws_running", lambda: False)
@@ -109,6 +123,12 @@ def real_run_gh():
 def real_graphql():
     """The genuine _graphql. Only for tests that also patch subprocess.run."""
     return _REAL_GRAPHQL
+
+
+@pytest.fixture
+def real_transport():
+    """The genuine gh_http._transport. Only for the live GitHub checks."""
+    return _REAL_TRANSPORT
 
 
 @pytest.fixture

@@ -154,7 +154,11 @@ Options can be combined, so `--repo nvaccess/nvda --debug` does both.
 
 ## Signing In with the GitHub CLI
 
-GHManage does not sign in to GitHub itself. Every request it makes goes through the GitHub CLI, `gh`, using the account `gh` is signed in to. That is a deliberate choice: GHManage never asks for a password or token and has nothing of yours to store or lose, and whatever `gh` can see, GHManage can see.
+GHManage does not sign in to GitHub itself. It uses the GitHub CLI, `gh`, and the account `gh` is signed in to. That is a deliberate choice: GHManage never asks for a password or token and stores nothing of yours, and whatever `gh` can see, GHManage can see.
+
+To be quick, GHManage sends most requests to GitHub itself rather than starting `gh` for each one. It borrows `gh`'s token for that while it runs, keeps it only in memory, and asks `gh` for it again whenever `gh`'s sign-in changes, so a `gh auth switch` or `gh auth refresh` in a terminal takes effect within a few seconds. The lists of issues and pull requests, merging, checks and downloads still go through `gh` itself.
+
+If your network needs something only `gh` handles, such as a proxy whose certificate GHManage won't accept, GHManage notices and goes back to sending everything through `gh`. To make it always do that, set the environment variable `GHMANAGE_TRANSPORT` to `gh`.
 
 ### Installing gh
 

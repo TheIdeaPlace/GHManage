@@ -15,8 +15,8 @@ most of a second each time. GHManage now sends those requests to GitHub itself
   - Commits, Releases, Branches, Insights, Security Alerts and Notifications
     take between a third and a half less time. Workflow Runs takes about a
     quarter less.
-  - Activity and My Work, which make several requests each, are about a second
-    quicker.
+  - Activity, which makes several requests, is about a second quicker, and My
+    Work about a second and a half.
 - **Issues & PRs** no longer asks GitHub whether the repository is a fork every
   time it loads. That cost almost half a second each time. GHManage now
   remembers the answer until it closes.

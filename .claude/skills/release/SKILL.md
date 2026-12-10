@@ -1,6 +1,6 @@
 ---
 name: release
-description: Cut a new GHManage release — pick the version, bump version.py, write the release notes, commit, push to main, tag, watch the CI build, and check the published release. Use when the user asks to make, cut, ship, tag or publish a release or new version of GHManage.
+description: Cut a new GHManage release — confirm the version, bump version.py, write the release notes, merge them through a pull request, tag on an explicit go, watch the CI build, and check the published release. Use when the user asks to make, cut, ship, tag or publish a release or new version of GHManage.
 ---
 
 # Releasing GHManage
@@ -8,15 +8,19 @@ description: Cut a new GHManage release — pick the version, bump version.py, w
 A release is a `v*` tag on `main`. Pushing the tag makes `.github/workflows/ghmanage.yml`
 build, sign and package the Windows and macOS apps and publish the GitHub Release. The
 installed apps update themselves from that release, so **a pushed tag reaches every user**.
-Asking for a release authorizes pushing to `main` and pushing the tag; nothing else
-outward-facing (no force pushes, no moving or deleting a pushed tag) without asking.
+
+**Tag only on an explicit go.** Push the tag only when the message literally says "go",
+"release it", "publish it" or "tag it". Talk about priorities ("get this build out"), a plan,
+or an answer to a version question is not a go; if the wording is anything less than
+explicit, ask one question: "Release vX.Y.Z now?" Everything up to the tag (version bump,
+notes, the pull request and its merge) can be done beforehand, so the go is the only step
+left. Nothing else outward-facing (no force pushes, no moving or deleting a pushed tag)
+without asking.
 
 ## 1. Check what is going out
 
-- `git fetch origin` and confirm the release commit will fast-forward `origin/main`
-  (`git rev-list --count HEAD..origin/main` is `0`). If `main` has moved, rebase first.
-- The working tree holds only what belongs in the release. Commit the feature work on
-  its own first, with a message describing the change.
+- `git fetch origin` and work on a release branch from `origin/main`. The feature work
+  is already merged to `main` through its own pull requests.
 - `git log --oneline <last tag>..HEAD` — this is what the notes must cover.
 - `python -m py_compile ghviewer.py gh_data.py updater.py` passes, and so does
   `python -m pytest -q`.
@@ -32,8 +36,11 @@ and the "Current versions" list in `COPILOT.md` for precedent:
 - **Patch** (0.7.0 → 0.7.1) — fixes, small additions to an existing feature, build or
   signing changes.
 
-State the version you picked and why in one line; don't stop to ask unless it is
-genuinely unclear.
+A version must read as higher the way a person reads it: after 0.9.1 comes 0.9.2, and if
+the middle number would pass 9, ask what comes next rather than rolling over to 10.
+
+If the user hasn't given the version, propose one with a one-line reason and **stop for
+the user to confirm it** before bumping anything.
 
 ## 3. Bump and write the notes
 
@@ -52,19 +59,30 @@ genuinely unclear.
 3. `COPILOT.md` → add a line to "Current versions"; update any section the change made
    stale.
 
-## 4. Commit, push, tag
+## 4. Pull request, then tag on go
+
+Stage the release files by name, never with `git add -A`:
 
 ```bash
-git add -A
+git add version.py docs/release-notes-vX.Y.Z.md COPILOT.md
 git commit -m "<what changed> (vX.Y.Z)"
-git push origin HEAD:main
-git tag vX.Y.Z
+git push -u origin <release-branch>
+gh pr create --fill
+```
+
+Wait for CI to pass, then squash-merge the pull request (`gh pr merge --squash`). Never
+push the release commit straight to `main`.
+
+When the explicit go arrives, tag the merged commit on `main`:
+
+```bash
+git fetch origin
+git tag vX.Y.Z origin/main
 git push origin vX.Y.Z
 ```
 
-Push `main` before the tag, so the tag never points at a commit `main` doesn't have.
-From a worktree branch, `HEAD:main` pushes the branch to `main`; it must be a
-fast-forward — never force it.
+Check `git log -1 origin/main` is the release commit before tagging, so the tag never
+points at the wrong commit.
 
 ## 5. Watch the build
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import argparse
+import contextlib
 import os
 import re
 import subprocess
@@ -2794,6 +2795,32 @@ def login_from_choice(text: str) -> str:
     return text.split(" — ", 1)[0].strip().lstrip("@").strip()
 
 
+@contextlib.contextmanager
+def _quiet_listbox(ctrl):
+    """Hide an unfocused Windows wx.ListBox while mutating it so Win32's
+    LB_SETCURSEL does not emit a spurious EVENT_OBJECT_FOCUS/SELECTION
+    before a modal dialog closes or while focus is elsewhere (#134)."""
+    hide = (wx.Platform == "__WXMSW__"
+            and isinstance(ctrl, wx.ListBox)
+            and ctrl.IsShown()
+            and wx.Window.FindFocus() is not ctrl)
+    if not hide:
+        yield
+        return
+    parent = ctrl.GetParent()
+    if parent is not None:
+        parent.Freeze()
+    try:
+        ctrl.Hide()
+        try:
+            yield
+        finally:
+            ctrl.Show()
+    finally:
+        if parent is not None:
+            parent.Thaw()
+
+
 class ChecklistRows(wx.ListView):
     """A checklist's rows on Windows, with the calls of the list box it stands
     in for. Virtual, so a row is redrawn from ``_rows`` and no text changes
@@ -2927,35 +2954,62 @@ class ChecklistDialog(wx.Dialog):
             wx.CallLater(400, announce.announce, note, announce.STATUS, False, True)
 
     def add_new(self) -> None:
+        was_on_list = wx.Window.FindFocus() is self.list
         dlg = wx.TextEntryDialog(self, self._new_prompt, self.GetTitle())
+        result: list[tuple[int, str, list[str], str]] = []
+
+        def apply(name: str) -> None:
+            same = self._same_as(name)
+            if len(same) > 1:
+                result.append((len(self.model), "", same, name))
+                return
+            rows_before = len(self.model)
+            row, said = self.model.add(same[0] if same else name)
+            if len(self.model) == rows_before:
+                self.list.SetString(row, self.model.row(row))
+            else:
+                self.list.Set(self.model.rows())
+            self.list.SetSelection(row)
+            self.summary.SetLabel(self.model.summary())
+            if self.note is not None:
+                self.note.SetLabel("")  # no longer true
+            result.append((rows_before, said, same, name))
+
+        def on_ok(event: wx.CommandEvent) -> None:
+            # Update and select the row while the name box is still open: once
+            # it closes, focus returns straight to that row in one event,
+            # instead of returning to the old row and then moving (#134).
+            name = dlg.GetValue()
+            if not result and name.strip():
+                apply(name)
+            event.Skip()
+
+        if hasattr(dlg, "Bind"):
+            dlg.Bind(wx.EVT_BUTTON, on_ok, id=wx.ID_OK)
         try:
             if dlg.ShowModal() != wx.ID_OK or not dlg.GetValue().strip():
                 return
-            name = dlg.GetValue()
+            if not result:
+                apply(dlg.GetValue())
         finally:
             dlg.Destroy()
-        same = self._same_as(name)
+        rows_before, said, same, name = result[0]
         if len(same) > 1:
             self._say_later(f"There are {len(same)} called {name.strip()}; "
                             "check the one you want.")
-            self.list.SetFocus()
+            if wx.Platform != "__WXMSW__" or not was_on_list:
+                self.list.SetFocus()
             return
-        rows_before = len(self.model)
-        row, said = self.model.add(same[0] if same else name)
-        self.list.Set(self.model.rows())
-        self.list.SetSelection(row)
-        self.summary.SetLabel(self.model.summary())
-        if self.note is not None:
-            self.note.SetLabel("")  # no longer true
         # The row is read as it's selected or focused ("triage, checked, new"),
         # so that isn't said too. "Already listed" isn't in the row, so it is
         # said once the row has been read. VoiceOver isn't told of a selection
         # made here, so on a Mac it's said if focus won't move to read it.
         if len(self.model) == rows_before:
             self._say_later(said)
-        elif wx.Platform != "__WXMSW__" and wx.Window.FindFocus() is self.list:
+        elif wx.Platform != "__WXMSW__" and was_on_list:
             self._say(said)
-        self.list.SetFocus()
+        if wx.Platform != "__WXMSW__" or not was_on_list:
+            self.list.SetFocus()
 
     def _on_list_key(self, event: wx.KeyEvent) -> None:
         key = event.GetKeyCode()
@@ -5121,7 +5175,8 @@ class GhViewerFrame(wx.Frame):
         the text it already has would do that for nothing.
         """
         if self.repo_list.GetString(i) != label:
-            self.repo_list.SetString(i, label)
+            with _quiet_listbox(self.repo_list):
+                self.repo_list.SetString(i, label)
 
     def _on_repos_loaded(self, repos, token: int | None = None) -> None:
         """Build the repository list: from a fresh ``RepoListing``, or from the
@@ -5159,56 +5214,57 @@ class GhViewerFrame(wx.Frame):
         # rather than at the top of the list while you are arrowing through.
         old = self.repo_list.GetSelection()
         previous = self.repo_list.GetClientData(old) if old != wx.NOT_FOUND else None
-        self.repo_list.Clear()
-        # The views that aren't of one repository come first, Favorites
-        # leading as it always has.
-        n_fav = len(self.favorites)
-        fav_label = f"★ Favorites ({n_fav})" if n_fav else "★ Favorites"
-        self.repo_list.Append(fav_label, clientData=FAVORITES_ENTRY)
-        for entry, label in self._category_entries():
-            self.repo_list.Append(self._category_label(entry, label), clientData=entry)
-        # Saved searches next: Enter runs one.
-        for saved in getattr(self, "saved_searches", []):
-            self.repo_list.Append(f"🔍 {saved.name}",
-                                  clientData=SEARCH_ENTRY_PREFIX + saved.name)
-        # Pinned (added-by-URL) repos next, marked with a pin
-        # Lower case: GitHub names aren't case-sensitive, and a pin typed as
-        # Owner/Repo is the same repository as owner/repo from your account.
         shown = set()
-        for name in self._pinned_repos:
-            if name.lower() in shown:
-                continue
-            shown.add(name.lower())
-            # If it's also in the gh list, reuse its description
-            desc = ""
-            for r in repos:
-                if r.get("nameWithOwner", "").lower() == name.lower():
-                    desc = r.get("description") or ""
-                    break
-            label = f"📌 {name} — {desc}" if desc else f"📌 {name}"
-            self.repo_list.Append(label, clientData=name)
-        # Then the user's own repos. Organizations' are under My
-        # Organizations, so a big one can't bury these. Not the ones you
-        # removed: GitHub still lists them, so they are left out here.
-        hidden = {h.lower() for h in self._hidden_repos}
         n_hidden = 0
-        for repo in repos:
-            name = repo.get("nameWithOwner", "")
-            if name.lower() in shown:
-                continue
-            if name.lower() in hidden:
-                n_hidden += 1
-                continue
-            shown.add(name.lower())
-            desc = repo.get("description") or ""
-            label = f"{name} — {desc}" if desc else name
-            self.repo_list.Append(label, clientData=name)
+        with _quiet_listbox(self.repo_list):
+            self.repo_list.Clear()
+            # The views that aren't of one repository come first, Favorites
+            # leading as it always has.
+            n_fav = len(self.favorites)
+            fav_label = f"★ Favorites ({n_fav})" if n_fav else "★ Favorites"
+            self.repo_list.Append(fav_label, clientData=FAVORITES_ENTRY)
+            for entry, label in self._category_entries():
+                self.repo_list.Append(self._category_label(entry, label), clientData=entry)
+            # Saved searches next: Enter runs one.
+            for saved in getattr(self, "saved_searches", []):
+                self.repo_list.Append(f"🔍 {saved.name}",
+                                      clientData=SEARCH_ENTRY_PREFIX + saved.name)
+            # Pinned (added-by-URL) repos next, marked with a pin
+            # Lower case: GitHub names aren't case-sensitive, and a pin typed as
+            # Owner/Repo is the same repository as owner/repo from your account.
+            for name in self._pinned_repos:
+                if name.lower() in shown:
+                    continue
+                shown.add(name.lower())
+                # If it's also in the gh list, reuse its description
+                desc = ""
+                for r in repos:
+                    if r.get("nameWithOwner", "").lower() == name.lower():
+                        desc = r.get("description") or ""
+                        break
+                label = f"📌 {name} — {desc}" if desc else f"📌 {name}"
+                self.repo_list.Append(label, clientData=name)
+            # Then the user's own repos. Organizations' are under My
+            # Organizations, so a big one can't bury these. Not the ones you
+            # removed: GitHub still lists them, so they are left out here.
+            hidden = {h.lower() for h in self._hidden_repos}
+            for repo in repos:
+                name = repo.get("nameWithOwner", "")
+                if name.lower() in shown:
+                    continue
+                if name.lower() in hidden:
+                    n_hidden += 1
+                    continue
+                shown.add(name.lower())
+                desc = repo.get("description") or ""
+                label = f"{name} — {desc}" if desc else name
+                self.repo_list.Append(label, clientData=name)
+            self._restore_repo_selection(previous)
         hidden_note = f" ({n_hidden} hidden)" if n_hidden else ""
         self._announce(
             f"Loaded {len(shown)} repositories{hidden_note}. "
             "Select one to view issues and PRs."
         )
-        self._restore_repo_selection(previous)
         # Take focus only when the list first appears, or when it already has
         # it. A rebuild (after Open Repository, say) must not pull you out of
         # what you are reading — and not when nothing in the app has focus
@@ -11172,15 +11228,16 @@ class GhViewerFrame(wx.Frame):
         each category, in the order Ctrl+1 to Ctrl+8 pick them."""
         old = self.repo_list.GetSelection()
         previous = self.repo_list.GetClientData(old) if old != wx.NOT_FOUND else None
-        self.repo_list.Clear()
-        n = len(settings.load_across_repos())
-        chosen = f" ({n} chosen)" if n else " (none chosen yet)"
-        self.repo_list.Append(f"Choose Repositories…{chosen}", clientData=CHOOSE_REPOS_ENTRY)
-        for kind, label, *_ in across.CATEGORIES:
-            self.repo_list.Append(label, clientData=ACROSS_ENTRY_PREFIX + kind)
-        self._restore_repo_selection(previous)
-        if self.repo_list.GetSelection() == wx.NOT_FOUND:
-            self.repo_list.SetSelection(0)  # never a list with nothing selected
+        with _quiet_listbox(self.repo_list):
+            self.repo_list.Clear()
+            n = len(settings.load_across_repos())
+            chosen = f" ({n} chosen)" if n else " (none chosen yet)"
+            self.repo_list.Append(f"Choose Repositories…{chosen}", clientData=CHOOSE_REPOS_ENTRY)
+            for kind, label, *_ in across.CATEGORIES:
+                self.repo_list.Append(label, clientData=ACROSS_ENTRY_PREFIX + kind)
+            self._restore_repo_selection(previous)
+            if self.repo_list.GetSelection() == wx.NOT_FOUND:
+                self.repo_list.SetSelection(0)  # never a list with nothing selected
         if not self._repos_loaded_once or self._current_focus() is self.repo_list:
             self.repo_list.SetFocus()
         self._repos_loaded_once = True

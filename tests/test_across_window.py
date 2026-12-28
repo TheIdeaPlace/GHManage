@@ -158,6 +158,36 @@ def test_choosing_saves_the_checked_repositories(chooser):
     assert new_label == "&Add Repository…"
 
 
+def test_saving_choose_repositories_refreshes_categories_quietly(monkeypatch):
+    # Issue #134: refreshing the left-hand ListBox while Choose Repositories is
+    # open must go through _quiet_listbox so Windows LB_SETCURSEL does not fire
+    # an extra focus event before focus returns to the main list.
+    import contextlib
+
+    entered = []
+
+    @contextlib.contextmanager
+    def spy_quiet(ctrl):
+        entered.append(("enter", ctrl))
+        try:
+            yield
+        finally:
+            entered.append(("exit", ctrl))
+
+    monkeypatch.setattr(V, "_quiet_listbox", spy_quiet)
+    monkeypatch.setattr(V, "ChecklistDialog", FakeChooser)
+    FakeChooser.add, FakeChooser.toggle = [], ["o/a"]
+    FakeChooser.answer = V.wx.ID_OK
+    f = _left_frame(view_mode=V.VIEW_ISSUES, _repos_loaded_once=True)
+    f._fill_categories = lambda: Frame._fill_categories(f)
+    f._select_across = lambda kind: None
+    f.across_repo_name = Frame.across_repo_name
+    settings.save_across_repos(["o/b"])
+    Frame._ask_across_repos(f, ["o/a", "o/b"], "")
+    assert entered == [("enter", f.repo_list), ("exit", f.repo_list)]
+    assert f.repo_list.rows[0][0] == "Choose Repositories… (2 chosen)"
+
+
 def test_an_added_address_becomes_its_repository_and_junk_is_left_out(chooser):
     FakeChooser.add = ["https://github.com/x/y", "nonsense"]
     Frame._ask_across_repos(chooser, ["o/a"], "")

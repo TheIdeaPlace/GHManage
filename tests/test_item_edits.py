@@ -1012,6 +1012,101 @@ def test_a_name_two_rows_share_is_said_after_the_row(monkeypatch):
         [], ["There are 2 called Board; check the one you want."])
 
 
+@pytest.mark.parametrize("focus_on_list, expect_set_focus", [(True, False), (False, True)])
+@pytest.mark.parametrize("typed, expected_op", [("triage", "set"), ("BUG", "set_string")])
+def test_add_new_updates_before_name_box_closes_and_avoids_redundant_focus(
+    monkeypatch, focus_on_list, expect_set_focus, typed, expected_op,
+):
+    # Issue #134: select the row while the name box is open so focus returns
+    # straight to it in one event, and skip a redundant SetFocus on Windows
+    # when focus was already on the list.
+    monkeypatch.setattr(ghviewer.wx, "Platform", "__WXMSW__")
+    events = []
+
+    class TrackingList(FakeListBox):
+        def Set(self, rows): events.append(("set", len(rows)))
+        def SetString(self, i, s):
+            super().SetString(i, s)
+            events.append(("set_string", i, s))
+        def SetSelection(self, i): events.append(("select", i))
+        def SetFocus(self): events.append(("focus",))
+
+    class BindingTextEntry:
+        def __init__(self, *a):
+            self._ok_handler = None
+        def Bind(self, event_type, handler, id=None):
+            if event_type == ghviewer.wx.EVT_BUTTON and id == ghviewer.wx.ID_OK:
+                self._ok_handler = handler
+        def GetValue(self): return typed
+        def ShowModal(self):
+            if self._ok_handler is not None:
+                self._ok_handler(SimpleNamespace(Skip=lambda: None))
+            events.append(("close",))
+            return ghviewer.wx.ID_OK
+        def Destroy(self): pass
+
+    box = TrackingList()
+    monkeypatch.setattr(ghviewer.wx, "TextEntryDialog", BindingTextEntry)
+    monkeypatch.setattr(ghviewer.wx.Window, "FindFocus",
+                        staticmethod(lambda: box if focus_on_list else None))
+    dlg = SimpleNamespace(model=Checklist(["bug"], []), list=box, note=None,
+                          summary=SimpleNamespace(SetLabel=lambda s: events.append(("summary", s))),
+                          _say=lambda m: events.append(("say", m)),
+                          _say_later=lambda m: events.append(("say_later", m)),
+                          _new_prompt="", _same_as=lambda t: [],
+                          GetTitle=lambda: "Set Labels")
+    ghviewer.ChecklistDialog.add_new(dlg)
+
+    close_idx = events.index(("close",))
+    op_idx = next(i for i, e in enumerate(events) if e[0] == expected_op)
+    sel_idx = next(i for i, e in enumerate(events) if e[0] == "select")
+    sum_idx = next(i for i, e in enumerate(events) if e[0] == "summary")
+    assert op_idx < sel_idx < sum_idx < close_idx
+    assert (("focus",) in events) is expect_set_focus
+    if expect_set_focus:
+        assert events.index(("focus",)) > close_idx
+
+
+@pytest.mark.parametrize("answer, typed", [
+    (ghviewer.wx.ID_CANCEL, "triage"),
+    (ghviewer.wx.ID_OK, "   "),
+])
+def test_add_new_cancel_or_blank_leaves_list_untouched(monkeypatch, answer, typed):
+    monkeypatch.setattr(ghviewer.wx, "Platform", "__WXMSW__")
+    touched = []
+
+    class GuardList(FakeListBox):
+        def Set(self, rows): touched.append("set")
+        def SetString(self, i, s): touched.append("set_string")
+        def SetSelection(self, i): touched.append("select")
+        def SetFocus(self): touched.append("focus")
+
+    class BindingTextEntry:
+        def __init__(self, *a): self._ok = None
+        def Bind(self, ev, fn, id=None):
+            if ev == ghviewer.wx.EVT_BUTTON and id == ghviewer.wx.ID_OK:
+                self._ok = fn
+        def GetValue(self): return typed
+        def ShowModal(self):
+            if answer == ghviewer.wx.ID_OK and self._ok is not None:
+                self._ok(SimpleNamespace(Skip=lambda: None))
+            return answer
+        def Destroy(self): pass
+
+    box = GuardList()
+    monkeypatch.setattr(ghviewer.wx, "TextEntryDialog", BindingTextEntry)
+    monkeypatch.setattr(ghviewer.wx.Window, "FindFocus", staticmethod(lambda: None))
+    model = Checklist(["bug"], [])
+    dlg = SimpleNamespace(model=model, list=box, note=None,
+                          summary=SimpleNamespace(SetLabel=lambda s: touched.append("summary")),
+                          _say=lambda m: touched.append("say"),
+                          _say_later=lambda m: touched.append("say_later"),
+                          _new_prompt="", _same_as=lambda t: [],
+                          GetTitle=lambda: "Set Labels")
+    ghviewer.ChecklistDialog.add_new(dlg)
+    assert touched == [] and model.names == ["bug"]
+
+
 def test_a_checklists_only_answer_is_said_whatever_speak_results_is(monkeypatch):
     told = []
     frame = SimpleNamespace(_tell=lambda msg, force=False: told.append((msg, force)) or True)

@@ -744,6 +744,7 @@ including the checks either side. The short version:
 - v1.2.0 — Categories mode (#130, across.py): View > Navigate By (settings nav_mode), the left list as Choose Repositories (settings across_repos) then eight categories, ACROSS_VIEWS read side by side from the chosen repositories, Group by Repository, ] [ between repositories, Enter opens in its own repository, G its repository; ChecklistDialog on Windows uses ChecklistRows, a virtual list view, because JAWS read a rewritten list-box row twice (#133); before_close saves Choose Repositories with the box still open
 - v1.2.1 — every unsigned .pyd is signed before vpk pack, since Velopack signs only .exe/.dll and Smart App Control blocked wx._core (#142); a tag build fails if any .exe/.dll/.pyd in the portable zip lacks a valid signature; launch.py logs a startup failure to ghmanage.log (#143)
 - v1.2.2 — speed (#146): gh_http.py sends `gh api` and GraphQL calls over HTTPS with gh's token (pooled connections, gh's output and error text, falls back to gh for what it can't send; GHMANAGE_TRANSPORT=gh forces gh), jq filters replaced by Python shaping (_dig, _each) so those calls go direct too (#148, #149); parent_repo's fork answer remembered for the session (#147); fetch_dispatch_spec quotes the branch in ?ref=
+- v1.2.3 — NVDA read some rows twice on Windows (#134, fixed by AndreLBGit in #153): ChecklistDialog.add_new updates and selects the row while the name box is still open, and _quiet_listbox hides an unfocused repo list while it is refilled, so focus reaches the row in one event
 
 ## Roadmap
 

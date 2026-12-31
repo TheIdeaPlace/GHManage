@@ -18,6 +18,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 GUIDE = ROOT / "docs" / "USER-GUIDE.md"
+PRIVACY = ROOT / "docs" / "PRIVACY.md"
 
 _spec = importlib.util.spec_from_file_location(
     "build_user_guide", ROOT / "scripts" / "build_user_guide.py")
@@ -290,6 +291,26 @@ def test_guide_sections_all_build_without_pandoc():
         bug.section_markdown(section, pages)  # raises on a broken link
 
 
+def test_the_winget_manifest_links_to_the_privacy_page():
+    manifest = (ROOT / "installer" / "winget"
+                / "TheIdeaPlace.GHManage.locale.en-US.yaml").read_text(encoding="utf-8")
+    assert "\nPrivacyUrl: https://theideaplace.github.io/GHManage/privacy.html\n" in manifest
+    assert "privacy" in bug.RESERVED_PAGES   # no guide section can take its address
+
+
+def test_the_privacy_policy_names_the_settings_and_log_files():
+    """A new file in the app data folder has to be in the policy too. Files
+    written elsewhere, or by gh and Velopack, are only checked by name."""
+    policy = PRIVACY.read_text(encoding="utf-8")
+    kept = set()
+    for source in ROOT.glob("*.py"):
+        kept |= set(re.findall(
+            r'(?:app_data_dir\(\) / |_NAME = )"([\w.-]+\.\w+)"', source.read_text(encoding="utf-8")))
+    assert {"settings.json", "favorites.json", "ghmanage.log", "crash.txt"} <= kept
+    kept |= {"ghmanage-update.log", "run-log-", "velopack_", "ghmanage-"}
+    assert [name for name in sorted(kept) if f"`{name}`" not in policy] == []
+
+
 # ── With pandoc ─────────────────────────────────────────────────────────
 
 
@@ -310,6 +331,7 @@ def test_build_guide_writes_linked_pages(tmp_path):
     assert set(names) == {"full.html", "index.html"} | {s.filename for s in sections}
     # releases.html is written by the release-history half of the build.
     (tmp_path / "releases.html").write_text("<p>stub</p>", encoding="utf-8")
+    bug.build_privacy(PRIVACY.read_text(encoding="utf-8"), str(tmp_path))
     assert bug.check_links(str(tmp_path)) == []
     index = (tmp_path / "index.html").read_text(encoding="utf-8")
     assert "Version 9.9.9" in index
@@ -318,3 +340,12 @@ def test_build_guide_writes_linked_pages(tmp_path):
     assert "<h3" not in first or "<h2" in first   # no skipped heading level
     shortcuts = (tmp_path / "keyboard-shortcuts.html").read_text(encoding="utf-8")
     assert '<th scope="col"' in shortcuts
+
+
+@needs_pandoc
+def test_build_privacy_writes_the_page_winget_links_to(tmp_path):
+    assert bug.build_privacy(PRIVACY.read_text(encoding="utf-8"), str(tmp_path)) == "privacy.html"
+    text = (tmp_path / "privacy.html").read_text(encoding="utf-8")
+    assert "<title>GHManage Privacy Policy</title>" in text
+    assert text.count("<h1") == 1
+    assert '<th scope="col"' in text

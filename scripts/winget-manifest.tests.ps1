@@ -112,6 +112,9 @@ try {
     $p = New-Params; $p.TemplateDir = New-Template 'TheIdeaPlace.GHManage.yaml' { param($t) $t -replace 'TheIdeaPlace.GHManage', 'KellyLford.GHManage' }
     Expect-Refused 'another package identifier' $p
 
+    $p = New-Params; $p.TemplateDir = New-Template $locale { param($t) $t -replace '(?m)^PrivacyUrl:.*\r?\n', '' }
+    Expect-Refused 'no PrivacyUrl' $p
+
     # An indented '#' line is text inside a block scalar, not a comment, and must survive.
     $p = New-Params; $p.TemplateDir = New-Template $locale { param($t) $t -replace '(?m)^(Description: \|-\r?\n)', "`$1  # Features`n" }
     & $script @p | Out-Null

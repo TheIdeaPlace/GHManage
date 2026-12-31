@@ -11,6 +11,10 @@ From docs/USER-GUIDE.md this writes:
 - index.html           the title page: version, a line about GHManage, the
                        section list, and links to the single page and releases
 
+from docs/PRIVACY.md:
+
+- privacy.html         the privacy policy, the PrivacyUrl of the winget package
+
 and from docs/release-notes-vX.Y.Z.md:
 
 - release-notes-vX.Y.Z.html   one page per released version
@@ -63,7 +67,7 @@ FOOTER_TITLES = {"download", "downloads", "install", "requirements", "updating",
                  "before you start", "reporting issues"}
 
 # Page names the build writes itself; a guide section must not collide.
-RESERVED_PAGES = {"index", "full", "releases"}
+RESERVED_PAGES = {"index", "full", "releases", "privacy"}
 
 
 # ── Markdown structure (pure) ───────────────────────────────────────────
@@ -520,10 +524,20 @@ def build_guide(guide_md: str, out_dir: str, version: str) -> list[str]:
   <li><a href="releases.html">All release notes</a>: what changed in every version</li>
   <li><a href="{REPO_URL}/releases">Downloads on GitHub</a></li>
   <li><a href="{REPO_URL}/issues">Report a problem or suggest an idea</a></li>
+  <li><a href="privacy.html">Privacy policy</a></li>
 </ul>"""
     write(out_dir, "index.html", page(GUIDE_TITLE, index_body))
     written.append("index.html")
     return written
+
+
+def build_privacy(privacy_md: str, out_dir: str) -> str:
+    """Write privacy.html. The name is fixed: published winget manifests link to it."""
+    write(out_dir, "privacy.html", page(
+        "GHManage Privacy Policy", render(privacy_md),
+        [("User Guide", "index.html", ""), ("All release notes", "releases.html", "")],
+        nav_label="Site"))
+    return "privacy.html"
 
 
 def tagged_releases(repo_root: str) -> list[tuple[str, date]]:
@@ -604,6 +618,8 @@ def main(argv: list[str] | None = None) -> int:
         guide_pages = build_guide(guide, args.out, args.version)
     except ValueError as exc:
         raise SystemExit(f"docs/USER-GUIDE.md: {exc}")
+    with open(os.path.join(args.repo_root, "docs", "PRIVACY.md"), encoding="utf-8") as f:
+        build_privacy(f.read(), args.out)
     release_pages, untagged = build_release_history(args.repo_root, args.out)
 
     broken = check_links(args.out)

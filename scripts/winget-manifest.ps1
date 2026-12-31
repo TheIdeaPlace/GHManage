@@ -86,6 +86,12 @@ foreach ($name in $files) {
         if (-not $text.Contains("InstallerUrl: $url`n")) { throw "Installer manifest has no InstallerUrl $url." }
     }
 
+    if ($name -like '*.locale.en-US.yaml' -and
+        $text -notmatch '(?m)^PrivacyUrl: https://theideaplace\.github\.io/GHManage/privacy\.html$') {
+        # winget-pkgs policy 1.5.1.
+        throw 'Locale manifest is missing the PrivacyUrl.'
+    }
+
     $target = Join-Path $OutDir $name
     [System.IO.File]::WriteAllText($target, $text, [System.Text.UTF8Encoding]::new($false))
     Write-Host "Wrote $target"

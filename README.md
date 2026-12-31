@@ -5,7 +5,8 @@ A **wxPython GUI** for viewing and managing GitHub issues, pull requests, and gi
 Built with [wxPython](https://www.wxpython.org/) and the [GitHub CLI (`gh`)](https://cli.github.com/).
 
 **The full user guide is at <https://theideaplace.github.io/GHManage/>**, and Help ▸
-User Guide (`F1`) opens it from the app. This README is a summary.
+User Guide (`F1`) opens it from the app. This README is a summary. What GHManage stores and
+sends is in the [privacy policy](https://theideaplace.github.io/GHManage/privacy.html).
 
 ## Features
 

@@ -107,7 +107,7 @@ The portable zips are complete copies of GHManage that run from any folder and w
 
 ### Where your settings live
 
-Favorites, the repositories you opened by address, and your other settings are small files in a `ghmanage` folder: `%APPDATA%\ghmanage` on Windows and `~/.config/ghmanage` on the Mac. Installed and portable copies share them. GHManage never stores GitHub credentials; those belong to `gh`. The [privacy policy](https://theideaplace.github.io/GHManage/privacy.html) lists every file it keeps and everything it sends.
+Favorites, the repositories you opened by address, and your other settings are small files in a `ghmanage` folder: `%APPDATA%\ghmanage` on Windows and `~/.config/ghmanage` on the Mac. Installed and portable copies share them. GHManage never stores GitHub credentials; those belong to `gh`. The [privacy policy](https://theideaplace.github.io/GHManage/privacy.html) explains what it keeps on your computer and what it sends.
 
 If updates ever misbehave, the update log is `%APPDATA%\GHManage\ghmanage-update.log` on Windows and `~/Library/Logs/GHManage/ghmanage-update.log` on the Mac. Attaching it to a bug report helps.
 

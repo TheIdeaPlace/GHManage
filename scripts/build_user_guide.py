@@ -13,7 +13,7 @@ From docs/USER-GUIDE.md this writes:
 
 from docs/PRIVACY.md:
 
-- privacy.html        the privacy policy, the PrivacyUrl of the winget package
+- privacy.html         the privacy policy, the PrivacyUrl of the winget package
 
 and from docs/release-notes-vX.Y.Z.md:
 

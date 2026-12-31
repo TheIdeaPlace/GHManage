@@ -298,14 +298,16 @@ def test_the_winget_manifest_links_to_the_privacy_page():
     assert "privacy" in bug.RESERVED_PAGES   # no guide section can take its address
 
 
-def test_the_privacy_policy_names_every_file_ghmanage_keeps():
-    """A new file in the app data folder has to be in the policy too."""
+def test_the_privacy_policy_names_the_settings_and_log_files():
+    """A new file in the app data folder has to be in the policy too. Files
+    written elsewhere, or by gh and Velopack, are only checked by name."""
     policy = PRIVACY.read_text(encoding="utf-8")
     kept = set()
     for source in ROOT.glob("*.py"):
         kept |= set(re.findall(
             r'(?:app_data_dir\(\) / |_NAME = )"([\w.-]+\.\w+)"', source.read_text(encoding="utf-8")))
     assert {"settings.json", "favorites.json", "ghmanage.log", "crash.txt"} <= kept
+    kept |= {"ghmanage-update.log", "run-log-", "velopack_", "ghmanage-"}
     assert [name for name in sorted(kept) if f"`{name}`" not in policy] == []
 
 

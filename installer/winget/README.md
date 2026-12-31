@@ -51,7 +51,11 @@ Velopack's Setup.exe.
   machine-wide and so may ask for elevation, and could add a second `gh` beside one from
   scoop or a zip. Users install `gh` themselves, as the user guide already says.
 - **`Moniker: ghmanage`**, so `winget install ghmanage` works without the full id.
-- **No `PrivacyUrl`.** GHManage has no privacy page; the field is optional.
+- **`PrivacyUrl`: `https://theideaplace.github.io/GHManage/privacy.html`.** The schema makes it
+  optional, but winget-pkgs policy 1.5.1 asks for it when an app handles personal information,
+  and a moderator asked for it on the first submission. The page is built from
+  `docs/PRIVACY.md` by `publish-user-guide.yml`. Keep its address: published manifests link to
+  it. When what GHManage stores or sends changes, change the policy and its date with it.
 
 ## SmartScreen
 

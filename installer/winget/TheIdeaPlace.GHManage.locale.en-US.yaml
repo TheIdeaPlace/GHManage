@@ -7,6 +7,8 @@ PackageLocale: en-US
 Publisher: Kelly Ford
 PublisherUrl: https://theideaplace.net/projects/
 PublisherSupportUrl: https://github.com/TheIdeaPlace/GHManage/issues
+# Policy 1.5.1 asks for it, because GHManage works with GitHub account data.
+PrivacyUrl: https://theideaplace.github.io/GHManage/privacy.html
 PackageName: GHManage
 PackageUrl: https://theideaplace.net/ghmanage/
 License: MIT

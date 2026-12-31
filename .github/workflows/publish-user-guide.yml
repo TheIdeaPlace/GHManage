@@ -71,6 +71,7 @@ jobs:
           test -f build/docs/index.html
           test -f build/docs/full.html
           test -f build/docs/releases.html
+          test -f build/docs/privacy.html
 
       - name: Configure Pages
         uses: actions/configure-pages@v6
